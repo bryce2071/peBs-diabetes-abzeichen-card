@@ -1,0 +1,1483 @@
+/*
+ * Diabetes-Auswertung für Home Assistant – Abzeichen, Rekorde, Kalender und Tagesprofil.
+ *
+ * Grundlage sind die Tageswerte der YourLoops-Anbindung (Langzeitstatistiken yourloops:*, ein Wert pro Tag) und
+ * für heute die Sensoren sensor.yourloops_*_heute. Das Tagesprofil nutzt die 5-Minuten-Statistik eines
+ * Glukosesensors; Home Assistant hält sie so lange wie den Verlauf (purge_keep_days, Standard 10 Tage).
+ *
+ *   type: custom:diabetes-abzeichen      Abzeichen heute (bisher) und gestern, letzte Woche, Serien, Rekorde, Sammlung
+ *     ansicht: voll                      kompakt = nur die aktuellen Abzeichen als Leiste (z. B. im Haupt-Tab)
+ *     navigation_path: /dashboard-diabetes/auswertung   kompakt: Ziel beim Antippen
+ *
+ *   type: custom:diabetes-kalender       jeder Tag gefärbt nach Zeit im Zielbereich, Antippen zeigt den Tag,
+ *     wochen: 13                         darunter der Schnitt je Wochentag
+ *
+ *   type: custom:diabetes-tagesprofil    Tagesprofil (AGP): Median und Streuung nach Uhrzeit, Zielbereich je Stunde
+ *     entity: sensor.yourloops_glukose   Glukosesensor mit Statistik (mg/dL oder mmol/L, angezeigt in mg/dL)
+ *     tage: 7                            1 bis 10
+ *     heute_zeigen: true                 heutigen Verlauf als Linie einzeichnen
+ *
+ * Für alle optional: statistik_praefix: "yourloops:", sensor_praefix: "sensor.yourloops_"
+ *
+ * Gezählt werden nur Tage mit mindestens 70 % Sensordaten. Rekorde gibt es erst nach 7 gültigen Tagen.
+ */
+const DA_VERSION = "1.0.1";
+
+const DA_TAG = 864e5;
+const DA_MIN = 6e4;
+
+const DA_STAT = ["zeit_im_ziel", "zeit_unter_70", "zeit_unter_54", "zeit_54_69", "zeit_ueber_180", "zeit_181_250",
+  "zeit_ueber_250", "glukose_mittel", "glukose_cv", "insulin", "basal", "bolus", "kh", "extra_kh", "alarme",
+  "loop_anteil", "sensornutzung"];
+const DA_LIVE = ["zeit_im_ziel_heute", "glukose_cv_heute", "glukose_mittel_heute", "insulin_heute", "kh_heute",
+  "alarme_heute", "sensornutzung_heute"];
+
+const DA_STANDARD = { statistik_praefix: "yourloops:", sensor_praefix: "sensor.yourloops_" };
+
+const DA_ABZ = {
+  rekord_ziel: { name: "Bester Tag", icon: "mdi:trophy", farbe: "#d4a106",
+    regel: "Mehr Zeit im Zielbereich als an jedem Tag davor (Rekord) oder der beste Wert seit mindestens 7 Tagen." },
+  rekord_insulin: { name: "Wenigstes Insulin", icon: "mdi:feather", farbe: "#00a3b8",
+    regel: "Weniger Insulin als an jedem Tag davor (Rekord) oder so wenig wie seit mindestens 7 Tagen nicht." },
+  rekord_cv: { name: "Stabilster Tag", icon: "mdi:scale-balance", farbe: "#5c6bc0",
+    regel: "Niedrigster Variationskoeffizient aller Tage davor (Rekord) oder seit mindestens 7 Tagen. Zählt an Tagen mit mindestens 70 % im Zielbereich." },
+  alle: { name: "Alle Ziele", icon: "mdi:check-decagram", farbe: "#8e24aa",
+    regel: "Alle Zielwerte der internationalen Empfehlung am selben Tag: Zielbereich mindestens 70 %, unter 70 weniger als 4 %, unter 54 weniger als 1 %, über 180 weniger als 25 %, über 250 weniger als 5 % und Variationskoeffizient höchstens 36 %." },
+  ziel: { name: "Zielbereich", icon: "mdi:bullseye-arrow", farbe: "#43a047", stufen: true,
+    regel: "Mindestens 70 % der Zeit zwischen 70 und 180 mg/dL. Silber ab 80 %, Gold ab 90 %." },
+  stabil: { name: "Stabil", icon: "mdi:sine-wave", farbe: "#3949ab", stufen: true,
+    regel: "Variationskoeffizient höchstens 36 %, Silber bis 30 %, Gold bis 25 %. Zählt an Tagen mit mindestens 70 % im Zielbereich." },
+  hypofrei: { name: "Ohne Unterzucker", icon: "mdi:shield-check", farbe: "#1e88e5",
+    regel: "Kein Wert unter 70 mg/dL. Zählt an Tagen mit mindestens 50 % im Zielbereich." },
+  spitzenfrei: { name: "Nie über 250", icon: "mdi:arrow-collapse-down", farbe: "#00897b",
+    regel: "Kein Wert über 250 mg/dL. Zählt an Tagen mit weniger als 4 % unter 70." },
+  alarmfrei: { name: "Alarmfrei", icon: "mdi:bell-off-outline", farbe: "#795548",
+    regel: "Kein Alarm der Pumpe an diesem Tag." },
+  serie_ziel: { name: "Serie im Ziel", icon: "mdi:fire", farbe: "#f4511e",
+    regel: "Mindestens 3 Tage in Folge mit 70 % im Zielbereich. Ein Tag ohne ausreichende Sensordaten beendet die Serie." },
+  serie_hypo: { name: "Ohne starken Unterzucker", icon: "mdi:shield-check-outline", farbe: "#039be5",
+    regel: "Mindestens 7 Tage in Folge kein Wert unter 54 mg/dL." },
+  woche_best: { name: "Beste Woche", icon: "mdi:calendar-star", farbe: "#d4a106",
+    regel: "Höchster Wochenschnitt im Zielbereich (Montag bis Sonntag) seit Beginn, ab der vierten Woche." },
+  woche_ziel: { name: "Woche im Ziel", icon: "mdi:calendar-check", farbe: "#2e7d32",
+    regel: "Im Schnitt der Woche (Montag bis Sonntag, mindestens 5 gültige Tage) mindestens 70 % im Zielbereich." },
+};
+const DA_REIHE = Object.keys(DA_ABZ);
+const DA_STUFEN = [null, { name: "Bronze", farbe: "#b0703c" }, { name: "Silber", farbe: "#8a96a3" },
+  { name: "Gold", farbe: "#d4a106" }];
+const DA_BEREICHE = [
+  { name: "< 54", farbe: "#8e0000" }, { name: "54–69", farbe: "#e53935" }, { name: "70–180", farbe: "#43a047" },
+  { name: "181–250", farbe: "#fbc02d" }, { name: "> 250", farbe: "#ef6c00" }];
+const DA_WT = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+const DA_WT_LANG = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"];
+const DA_MON = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
+const DA_MON_LANG = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
+  "November", "Dezember"];
+
+// ----- Hilfsfunktionen --------------------------------------------------------------------------------------------
+
+function daEsc(s) {
+  return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function daZahl(v) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
+  const x = Number(v);
+  return Number.isFinite(x) ? x + 0 : null;  // + 0 macht aus −0 eine 0
+}
+
+function daFmt(v, n = 0, min = n) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "–";
+  const x = Math.abs(v) < 0.5 / 10 ** n ? 0 : v;  // kein „−0“
+  return new Intl.NumberFormat("de-DE", { minimumFractionDigits: min, maximumFractionDigits: n }).format(x);
+}
+
+function daTz(hass) {
+  return (hass && hass.config && hass.config.time_zone) || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+const daFormate = new Map();
+/** Kalendertag (JJJJ-MM-TT), Stunde und Minute eines Zeitpunkts in der Zeitzone von Home Assistant. */
+function daTeile(ms, tz) {
+  let f = daFormate.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    daFormate.set(tz, f);
+  }
+  const p = {};
+  for (const x of f.formatToParts(new Date(ms))) p[x.type] = x.value;
+  return { key: `${p.year}-${p.month}-${p.day}`, h: Number(p.hour) % 24, m: Number(p.minute) };
+}
+
+function daMs(v) {
+  return typeof v === "number" ? v : Date.parse(v);
+}
+
+// Kalenderrechnen auf Tagesschlüsseln (UTC-Datum, damit Sommer-/Winterzeit nicht stört)
+function daKeyDatum(k) {
+  const [j, m, t] = k.split("-").map(Number);
+  return new Date(Date.UTC(j, m - 1, t));
+}
+function daPlus(k, n) {
+  const d = daKeyDatum(k);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+function daDiff(a, b) {
+  return Math.round((daKeyDatum(b) - daKeyDatum(a)) / DA_TAG);
+}
+function daWt(k) {
+  return (daKeyDatum(k).getUTCDay() + 6) % 7;  // 0 = Montag
+}
+function daKurz(k) {
+  return k.slice(8, 10) + "." + k.slice(5, 7) + ".";
+}
+/** heute · gestern · vorgestern · sonst „Do 22.10.“ */
+function daTagText(k, heute, mitDatum = false) {
+  const d = daDiff(k, heute);
+  if (!mitDatum && d >= 0 && d <= 2) return ["heute", "gestern", "vorgestern"][d];
+  return DA_WT[daWt(k)] + " " + daKurz(k);
+}
+function daSpanne(von, bis) {
+  return von.slice(5, 7) === bis.slice(5, 7) ? von.slice(8, 10) + ".–" + daKurz(bis) : daKurz(von) + "–" + daKurz(bis);
+}
+function daGross(s) {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+function daTageText(n) {
+  return n === 1 ? "1 Tag" : n + " Tage";
+}
+function daDauerWerte(werte) {
+  const min = Math.round((werte || 0) * 5);
+  const h = Math.floor(min / 60);
+  return h ? h + " Std." + (min % 60 ? " " + (min % 60) + " Min." : "") : min + " Min.";
+}
+function daTirFarbe(v) {
+  if (v === null || v === undefined) return "";
+  return v >= 90 ? "#1b5e20" : v >= 80 ? "#43a047" : v >= 70 ? "#9ccc65" : v >= 50 ? "#fb8c00" : "#e53935";
+}
+function daNavigiere(pfad) {
+  if (!pfad) return;
+  history.pushState(null, "", pfad);
+  window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+}
+
+// ----- Daten laden ------------------------------------------------------------------------------------------------
+
+const daCache = new Map();
+
+/** Tageswerte aus den Langzeitstatistiken, ohne den laufenden Tag. Mehrere Karten teilen sich eine Abfrage. */
+function daLadeTage(hass, praefix) {
+  const tz = daTz(hass);
+  const heute = daTeile(Date.now(), tz).key;
+  const alt = daCache.get(praefix);
+  if (alt && alt.heute === heute && Date.now() - alt.zeit < 10 * DA_MIN) return alt.p;
+  const p = hass.callWS({
+    type: "recorder/statistics_during_period",
+    start_time: new Date(Date.now() - 400 * DA_TAG).toISOString(),
+    statistic_ids: DA_STAT.map((s) => praefix + s),
+    period: "day",
+    types: ["mean"],
+  }).then((res) => {
+    const map = new Map();
+    for (const s of DA_STAT) {
+      for (const r of (res && res[praefix + s]) || []) {
+        const key = daTeile(daMs(r.start) + 6 * 36e5, tz).key;
+        if (key >= heute) continue;
+        if (!map.has(key)) map.set(key, { key });
+        map.get(key)[s] = daZahl(r.mean);
+      }
+    }
+    return { heute, tz, tage: [...map.values()].sort((a, b) => (a.key < b.key ? -1 : 1)) };
+  });
+  daCache.set(praefix, { zeit: Date.now(), heute, p });
+  p.catch(() => {
+    if (daCache.get(praefix) && daCache.get(praefix).p === p) daCache.delete(praefix);
+  });
+  return p;
+}
+
+/** Werte von heute aus den Sensoren; gültig ab 6 Stunden Sensordaten (72 Werte). */
+function daLive(hass, praefix, heute) {
+  if (!hass) return null;
+  const s = (n) => hass.states[praefix + n];
+  const w = (n) => {
+    const st = s(n);
+    return st ? daZahl(st.state) : null;
+  };
+  const z = s("zeit_im_ziel_heute");
+  if (!z) return null;
+  const a = z.attributes || {};
+  const sn = daZahl(a.sehr_niedrig);
+  const ni = daZahl(a.niedrig);
+  const ho = daZahl(a.hoch);
+  const sh = daZahl(a.sehr_hoch);
+  const ins = s("insulin_heute");
+  const g = {
+    key: heute, live: true,
+    tir: daZahl(z.state),
+    tbr: sn !== null && ni !== null ? sn + ni : null, tbr54: sn,
+    tar: ho !== null && sh !== null ? ho + sh : null, tar250: sh,
+    u54: sn, b5469: ni, b181: ho,
+    mittel: w("glukose_mittel_heute"), cv: w("glukose_cv_heute"),
+    insulin: w("insulin_heute"), basal: ins ? daZahl(ins.attributes.basal) : null,
+    bolus: ins ? daZahl(ins.attributes.bolus) : null,
+    kh: w("kh_heute"), alarme: w("alarme_heute"), sensor: w("sensornutzung_heute"),
+    werte: daZahl(a.werte),
+  };
+  g.gueltig = g.tir !== null && g.werte !== null && g.werte >= 72;
+  return g;
+}
+
+// ----- Auswertung -------------------------------------------------------------------------------------------------
+
+function daBewerte(t) {
+  const z = (k) => daZahl(t[k]);
+  const g = {
+    key: t.key,
+    tir: z("zeit_im_ziel"), tbr: z("zeit_unter_70"), tbr54: z("zeit_unter_54"),
+    tar: z("zeit_ueber_180"), tar250: z("zeit_ueber_250"),
+    u54: z("zeit_unter_54"), b5469: z("zeit_54_69"), b181: z("zeit_181_250"),
+    mittel: z("glukose_mittel"), cv: z("glukose_cv"),
+    insulin: z("insulin"), basal: z("basal"), bolus: z("bolus"), kh: z("kh"), extra_kh: z("extra_kh"),
+    alarme: z("alarme"), loop: z("loop_anteil"), sensor: z("sensornutzung"),
+  };
+  g.gueltig = g.tir !== null && g.sensor !== null && g.sensor >= 70;
+  return g;
+}
+
+/** Abzeichen, die ein Tag aus eigener Kraft verdient (ohne Vergleich mit anderen Tagen). */
+function daTagesAbz(g) {
+  const a = [];
+  if (!g || !g.gueltig) return a;
+  const { tir, tbr, tbr54, tar, tar250, cv, alarme } = g;
+  if (tir >= 70) a.push({ id: "ziel", stufe: tir >= 90 ? 3 : tir >= 80 ? 2 : 1, wert: tir });
+  if (tir >= 70 && tbr !== null && tbr < 4 && tbr54 !== null && tbr54 < 1 && tar !== null && tar < 25 &&
+    tar250 !== null && tar250 < 5 && cv !== null && cv <= 36) a.push({ id: "alle", wert: tir });
+  if (tbr !== null && tbr < 0.05 && tir >= 50) a.push({ id: "hypofrei" });
+  if (tar250 !== null && tar250 < 0.05 && tbr !== null && tbr < 4) a.push({ id: "spitzenfrei" });
+  if (cv !== null && tir >= 70 && cv <= 36) a.push({ id: "stabil", stufe: cv <= 25 ? 3 : cv <= 30 ? 2 : 1, wert: cv });
+  if (alarme !== null && alarme < 0.5) a.push({ id: "alarmfrei" });
+  return a;
+}
+
+/** Rekord ({rekord}) oder bester Wert seit mindestens 7 Tagen ({seit}); vorher = gültige Tage davor. */
+function daRekord(vorher, g, feld, art) {
+  const wert = g[feld];
+  if (wert === null || wert === undefined) return null;
+  const liste = vorher.filter((x) => x[feld] !== null && x[feld] !== undefined);
+  if (liste.length < 7) return null;
+  for (let i = liste.length - 1; i >= 0; i--) {
+    const v = liste[i][feld];
+    if (art === "max" ? v >= wert : v <= wert) {
+      const seit = daDiff(liste[i].key, g.key);
+      return seit >= 7 ? { seit, wert } : null;
+    }
+  }
+  return { rekord: true, wert, tage: liste.length };
+}
+
+function daSortiere(abz) {
+  return abz.sort((a, b) => DA_REIHE.indexOf(a.id) - DA_REIHE.indexOf(b.id));
+}
+
+function daSerien(proTag, von, bis, bed) {
+  const serien = [];
+  let lauf = null;
+  if (von && bis) {
+    for (let k = von; k <= bis; k = daPlus(k, 1)) {
+      const e = proTag.get(k);
+      if (e && e.g.gueltig && bed(e.g)) {
+        if (!lauf) lauf = { von: k, bis: k, laenge: 0 };
+        lauf.bis = k;
+        lauf.laenge++;
+      } else if (lauf) {
+        serien.push(lauf);
+        lauf = null;
+      }
+    }
+  }
+  if (lauf) serien.push(lauf);
+  const letzte = serien[serien.length - 1];
+  let beste = null;
+  for (const s of serien) if (!beste || s.laenge > beste.laenge) beste = s;
+  return { serien, aktuell: letzte && letzte.bis === bis ? letzte : null, beste };
+}
+
+/** Alles, was die Karten brauchen: Tage mit Abzeichen, heute, Serien, Wochen, Monate, Rekorde, Zähler. */
+function daAnalyse(daten, live) {
+  const heute = daten.heute;
+  const proTag = new Map();
+  const gueltig = [];
+  const zaehler = {};
+  const zaehle = (id, key, stufe) => {
+    const z = zaehler[id] || (zaehler[id] = { n: 0, st: [0, 0, 0, 0], zuletzt: null });
+    z.n++;
+    if (stufe) z.st[stufe]++;
+    if (!z.zuletzt || key > z.zuletzt) z.zuletzt = key;
+  };
+
+  for (const t of daten.tage) {
+    const g = daBewerte(t);
+    const abz = daTagesAbz(g);
+    if (g.gueltig) {
+      const r1 = daRekord(gueltig, g, "tir", "max");
+      if (r1) abz.push({ id: "rekord_ziel", ...r1 });
+      if (g.insulin !== null && g.insulin > 10) {
+        const r2 = daRekord(gueltig.filter((x) => x.insulin !== null && x.insulin > 10), g, "insulin", "min");
+        if (r2) abz.push({ id: "rekord_insulin", ...r2 });
+      }
+      if (g.cv !== null && g.tir >= 70) {
+        const r3 = daRekord(gueltig.filter((x) => x.tir >= 70), g, "cv", "min");
+        if (r3) abz.push({ id: "rekord_cv", ...r3 });
+      }
+      gueltig.push(g);
+    }
+    daSortiere(abz);
+    for (const a of abz) zaehle(a.id, g.key, a.stufe);
+    proTag.set(g.key, { g, abz });
+  }
+
+  const ersterKey = gueltig.length ? gueltig[0].key : null;
+  const letzterKey = daten.tage.length ? daten.tage[daten.tage.length - 1].key : null;
+  const gestern = daPlus(heute, -1);
+
+  // Serien
+  const sZiel = daSerien(proTag, ersterKey, letzterKey, (g) => g.tir >= 70);
+  const sHypo = daSerien(proTag, ersterKey, letzterKey, (g) => g.tbr54 !== null && g.tbr54 < 0.05);
+  for (const s of sZiel.serien) if (s.laenge >= 3) zaehle("serie_ziel", s.bis);
+  for (const s of sHypo.serien) if (s.laenge >= 7) zaehle("serie_hypo", s.bis);
+
+  // Wochen (Montag bis Sonntag, abgeschlossen, mindestens 5 gültige Tage)
+  const wMap = new Map();
+  for (const g of gueltig) {
+    const mo = daPlus(g.key, -daWt(g.key));
+    const w = wMap.get(mo) || { von: mo, bis: daPlus(mo, 6), n: 0, summe: 0 };
+    w.n++;
+    w.summe += g.tir;
+    wMap.set(mo, w);
+  }
+  const wochen = [...wMap.values()].filter((w) => w.bis < heute && w.n >= 5).sort((a, b) => (a.von < b.von ? -1 : 1));
+  let wBest = null;
+  wochen.forEach((w, i) => {
+    w.tir = w.summe / w.n;
+    w.abz = [];
+    if (i >= 3 && w.tir > wBest) w.abz.push({ id: "woche_best", rekord: true, wert: w.tir });
+    if (w.tir >= 70) w.abz.push({ id: "woche_ziel", wert: w.tir });
+    for (const a of w.abz) zaehle(a.id, w.bis);
+    if (wBest === null || w.tir > wBest) wBest = w.tir;
+  });
+  const letzteWoche = wochen.length ? wochen[wochen.length - 1] : null;
+
+  // Monate (mindestens 14 gültige Tage)
+  const mMap = new Map();
+  for (const g of gueltig) {
+    const mk = g.key.slice(0, 7);
+    const m = mMap.get(mk) || { key: mk, n: 0, summe: 0 };
+    m.n++;
+    m.summe += g.tir;
+    mMap.set(mk, m);
+  }
+  const monate = [...mMap.values()].map((m) => ({ ...m, tir: m.summe / m.n }));
+
+  // Rekorde (bei Gleichstand zählt der frühere Tag)
+  const rek = {};
+  for (const g of gueltig) {
+    if (!rek.ziel || g.tir > rek.ziel.wert) rek.ziel = { wert: g.tir, key: g.key };
+    if (g.insulin !== null && g.insulin > 10 && (!rek.insulin || g.insulin < rek.insulin.wert)) {
+      rek.insulin = { wert: g.insulin, key: g.key };
+    }
+    if (g.cv !== null && g.tir >= 70 && (!rek.cv || g.cv < rek.cv.wert)) rek.cv = { wert: g.cv, key: g.key };
+  }
+  for (const [key, e] of proTag) {
+    if (e.abz.length && (!rek.abz || e.abz.length > rek.abz.wert)) rek.abz = { wert: e.abz.length, key };
+  }
+  for (const w of wochen) if (!rek.woche || w.tir > rek.woche.wert) rek.woche = { wert: w.tir, von: w.von, bis: w.bis };
+  for (const m of monate) if (m.n >= 14 && (!rek.monat || m.tir > rek.monat.wert)) rek.monat = { wert: m.tir, key: m.key, n: m.n };
+
+  // Letzter abgeschlossener Tag mit Serien-Abzeichen
+  let letzter = null;
+  if (letzterKey) {
+    const e = proTag.get(letzterKey);
+    const abz = e.abz.slice();
+    if (sZiel.aktuell && sZiel.aktuell.laenge >= 3) abz.push({ id: "serie_ziel", wert: sZiel.aktuell.laenge });
+    if (sHypo.aktuell && sHypo.aktuell.laenge >= 7) abz.push({ id: "serie_hypo", wert: sHypo.aktuell.laenge });
+    letzter = { g: e.g, abz: daSortiere(abz) };
+  }
+
+  // Heute (bisher)
+  let heuteAn = null;
+  if (live) {
+    heuteAn = { ...live, abz: daTagesAbz(live).map((a) => ({ ...a, live: true })) };
+    if (live.werte !== null && live.werte >= 144) {
+      const r = daRekord(gueltig, live, "tir", "max");
+      if (r) heuteAn.abz.push({ id: "rekord_ziel", ...r, live: true });
+    }
+    const weiter = letzterKey === gestern;
+    if (live.gueltig && live.tir >= 70) {
+      const n = (weiter && sZiel.aktuell ? sZiel.aktuell.laenge : 0) + 1;
+      if (n >= 3) heuteAn.abz.push({ id: "serie_ziel", wert: n, live: true });
+    }
+    if (live.gueltig && live.tbr54 !== null && live.tbr54 < 0.05) {
+      const n = (weiter && sHypo.aktuell ? sHypo.aktuell.laenge : 0) + 1;
+      if (n >= 7) heuteAn.abz.push({ id: "serie_hypo", wert: n, live: true });
+    }
+    daSortiere(heuteAn.abz);
+  }
+
+  let summe = 0;
+  for (const id in zaehler) summe += zaehler[id].n;
+  return { heute, gestern, proTag, gueltig, ersterKey, letzterKey, letzter, heuteAn, sZiel, sHypo, wochen,
+    letzteWoche, monate, rek, zaehler, summe };
+}
+
+// ----- Bausteine für die Darstellung ------------------------------------------------------------------------------
+
+function daChipText(a) {
+  const st = a.stufe ? " · " + DA_STUFEN[a.stufe].name : "";
+  const bisher = a.live ? " · bisher" : "";
+  switch (a.id) {
+    case "ziel": return daFmt(a.wert, 1, 0) + " %" + st + bisher;
+    case "stabil": return "CV " + daFmt(a.wert, 1, 0) + " %" + st + bisher;
+    case "alle": return "Volltreffer" + bisher;
+    case "hypofrei": return "kein Wert unter 70" + bisher;
+    case "spitzenfrei": return "kein Wert über 250" + bisher;
+    case "alarmfrei": return "kein Alarm" + bisher;
+    case "rekord_ziel":
+      if (a.live) return (a.rekord ? "auf Rekordkurs" : "bester seit " + a.seit + " Tagen") + " · " + daFmt(a.wert, 1, 0) + " %";
+      return (a.rekord ? "Rekord" : "bester seit " + a.seit + " Tagen") + " · " + daFmt(a.wert, 1, 0) + " %";
+    case "rekord_insulin": return (a.rekord ? "Rekord" : "seit " + a.seit + " Tagen") + " · " + daFmt(a.wert, 1, 0) + " IE";
+    case "rekord_cv": return (a.rekord ? "Rekord" : "seit " + a.seit + " Tagen") + " · CV " + daFmt(a.wert, 1, 0) + " %";
+    case "serie_ziel":
+    case "serie_hypo": return a.wert + " Tage in Folge" + (a.live ? " mit heute" : "");
+    case "woche_best": return "Rekord · Ø " + daFmt(a.wert, 0) + " %";
+    case "woche_ziel": return "Ø " + daFmt(a.wert, 0) + " % im Zielbereich";
+    default: return "";
+  }
+}
+
+function daIcon(icon, farbe, cls = "") {
+  return `<span class="ic${cls ? " " + cls : ""}" style="--f:${farbe}"><ha-icon icon="${icon}"></ha-icon></span>`;
+}
+
+function daChip(a, neu = false) {
+  const d = DA_ABZ[a.id];
+  if (!d) return "";
+  const farbe = a.stufe ? DA_STUFEN[a.stufe].farbe : d.farbe;
+  return `<span class="abz${a.live ? " live" : ""}" title="${daEsc(d.name + ": " + d.regel)}">` +
+    daIcon(d.icon, farbe) +
+    `<span class="tx"><b>${daEsc(d.name)}</b><small>${daEsc(daChipText(a))}</small></span>` +
+    (neu && a.rekord && !a.live ? `<span class="neu">NEU</span>` : "") + `</span>`;
+}
+
+function daBereichsBalken(g) {
+  const teile = [g.u54, g.b5469, g.tir, g.b181, g.tar250];
+  if (teile.some((x) => x === null || x === undefined)) return "";
+  const summe = teile.reduce((s, x) => s + x, 0) || 1;
+  return `<div class="bb">` + teile.map((x, i) => x > 0 ?
+    `<i style="width:${(x / summe) * 100}%;background:${DA_BEREICHE[i].farbe}" title="${DA_BEREICHE[i].name}: ${daFmt(x, 1, 0)} %"></i>` : "").join("") +
+    `</div>`;
+}
+
+const DA_CSS = `
+:host { display: block; }
+ha-card { padding: 12px 14px 14px; overflow: hidden; }
+.kopf { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px 4px; }
+.kopf b { font-size: 1em; font-weight: 500; }
+.kopf span { font-size: .8em; color: var(--secondary-text-color); text-align: right; }
+.gruppe { margin-top: 14px; }
+.gt { display: flex; align-items: baseline; gap: 6px; margin: 0 2px 7px; font-size: .8em; font-weight: 600;
+  color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: .04em; }
+.gt span { font-weight: 400; text-transform: none; letter-spacing: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.abz { display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px 3px 3px; border-radius: 999px;
+  background: var(--secondary-background-color, rgba(127,127,127,.1)); border: 1px solid transparent;
+  max-width: 100%; box-sizing: border-box; }
+.abz.live { background: transparent; border: 1px dashed var(--divider-color, rgba(127,127,127,.45)); }
+.ic { width: 30px; height: 30px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  flex: none; background: var(--f); color: #fff; box-shadow: inset 0 0 0 2px rgba(255,255,255,.28); }
+.ic ha-icon { --mdc-icon-size: 18px; display: flex; }
+.abz .tx { display: flex; flex-direction: column; line-height: 1.18; min-width: 0; }
+.abz .tx b { font-size: .84em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.abz .tx small { font-size: .74em; color: var(--secondary-text-color); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.neu { font-size: .62em; font-weight: 700; letter-spacing: .05em; color: #fff; background: var(--error-color, #db4437);
+  border-radius: 6px; padding: 1px 5px; flex: none; }
+.leer { font-size: .86em; color: var(--secondary-text-color); margin: 0 2px; line-height: 1.4; }
+.fehler { color: var(--error-color, #db4437); }
+/* kompakt */
+ha-card.kompakt { padding: 8px 10px; }
+ha-card.klick { cursor: pointer; }
+.kz { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.kg { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.kl { font-size: .74em; font-weight: 600; color: var(--secondary-text-color); text-transform: uppercase;
+  letter-spacing: .04em; margin-right: 2px; }
+.abz.plus { padding: 0 12px; min-height: 38px; font-size: .82em; font-weight: 600; color: var(--secondary-text-color); }
+.mehr { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: .8em; white-space: nowrap;
+  color: var(--primary-color); }
+.mehr ha-icon { --mdc-icon-size: 16px; display: flex; }
+/* Serien und Rekorde */
+.liste { display: flex; flex-direction: column; gap: 9px; }
+.zeile { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; }
+.zeile .ic { width: 32px; height: 32px; }
+.zeile .zl { font-size: .9em; line-height: 1.25; min-width: 0; }
+.zeile .zl small { display: block; font-size: .82em; color: var(--secondary-text-color); }
+.zeile .zw { text-align: right; font-weight: 600; white-space: nowrap; }
+.zeile .zw small { display: block; font-weight: 400; font-size: .74em; color: var(--secondary-text-color); }
+.zeile .zw b { font-size: 1.35em; }
+/* Sammlung */
+.samm { display: grid; grid-template-columns: repeat(auto-fill, minmax(98px, 1fr)); gap: 8px; }
+.sk { border-radius: 12px; padding: 10px 6px 8px; background: var(--secondary-background-color, rgba(127,127,127,.08));
+  display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: center; min-width: 0; }
+.sk .ic { width: 42px; height: 42px; margin-bottom: 2px; }
+.sk .ic ha-icon { --mdc-icon-size: 24px; }
+.sk.nie .ic { background: var(--disabled-text-color, #9e9e9e); opacity: .45; }
+.sk.nie b, .sk.nie .anz { opacity: .55; }
+.sk b { font-size: .76em; font-weight: 600; line-height: 1.2; }
+.sk .anz { font-size: 1.15em; font-weight: 700; }
+.sk .st { display: flex; gap: 6px; font-size: .7em; color: var(--secondary-text-color); }
+.sk .st i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 2px; }
+.sk small { font-size: .68em; color: var(--secondary-text-color); line-height: 1.2; }
+.sk.frisch { box-shadow: inset 0 0 0 2px var(--f); }
+details { margin-top: 14px; font-size: .84em; }
+summary { cursor: pointer; color: var(--primary-color); margin: 0 2px; }
+details ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.4; }
+details li { margin-bottom: 5px; }
+details p { margin: 8px 2px 0; color: var(--secondary-text-color); line-height: 1.4; }
+/* Bereichsbalken */
+.bb { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--divider-color, rgba(127,127,127,.2)); }
+.bb i { display: block; height: 100%; }
+`;
+
+// ----- Basis für die drei Karten ----------------------------------------------------------------------------------
+
+class DaBasis extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._laden();
+    if (this._liveGeaendert()) this._zeichnen();
+  }
+
+  connectedCallback() {
+    clearInterval(this._takt);
+    this._takt = setInterval(() => this._laden(), 5 * DA_MIN);
+    this._laden();
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._takt);
+  }
+
+  getCardSize() {
+    return 6;
+  }
+
+  getGridOptions() {
+    return { columns: "full", min_columns: 6 };
+  }
+
+  /** Tageswerte laden (aus dem gemeinsamen Zwischenspeicher, neu alle 10 Minuten und nach Mitternacht). */
+  _laden(sofort = false) {
+    if (!this._hass || !this._cfg) return;
+    if (!sofort && this._ladeCheck && Date.now() - this._ladeCheck < 30000) return;
+    this._ladeCheck = Date.now();
+    daLadeTage(this._hass, this._cfg.statistik_praefix).then((d) => {
+      if (d !== this._daten) {
+        this._daten = d;
+        this._fehler = null;
+        this._zeichnen();
+      }
+    }).catch((e) => {
+      const f = "Tageswerte nicht lesbar: " + ((e && (e.message || e.code)) || e);
+      if (f !== this._fehler) {
+        this._fehler = f;
+        this._zeichnen();
+      }
+    });
+  }
+
+  _liveGeaendert() {
+    if (!this._hass || !this._cfg) return false;
+    const neu = DA_LIVE.map((n) => this._hass.states[this._cfg.sensor_praefix + n]);
+    if (this._alt && neu.every((s, i) => s === this._alt[i])) return false;
+    this._alt = neu;
+    return true;
+  }
+
+  _analyse() {
+    if (!this._daten) return null;
+    const heute = daTeile(Date.now(), daTz(this._hass)).key;
+    if (heute !== this._daten.heute) this._laden(true);  // nach Mitternacht neu laden
+    return daAnalyse(this._daten, daLive(this._hass, this._cfg.sensor_praefix, this._daten.heute));
+  }
+
+  _karte(inhalt, cls = "") {
+    this.shadowRoot.innerHTML = `<style>${DA_CSS}${this._css ? this._css() : ""}</style>` +
+      `<ha-card class="${cls}">${inhalt}</ha-card>`;
+  }
+
+  _status() {
+    if (this._fehler) return `<div class="leer fehler">${daEsc(this._fehler)}</div>`;
+    if (!this._daten) return `<div class="leer">Auswertung wird geladen …</div>`;
+    if (!this._daten.tage.length) {
+      return `<div class="leer">Keine Tageswerte gefunden (${daEsc(this._cfg.statistik_praefix)}zeit_im_ziel).</div>`;
+    }
+    return "";
+  }
+}
+
+// ----- Karte: Abzeichen -------------------------------------------------------------------------------------------
+
+class DiabetesAbzeichen extends DaBasis {
+  constructor() {
+    super();
+    this.shadowRoot.addEventListener("click", (ev) => {
+      if (this._cfg && this._cfg.ansicht === "kompakt" && this._cfg.navigation_path && !ev.target.closest("summary")) {
+        daNavigiere(this._cfg.navigation_path);
+      }
+    });
+  }
+
+  setConfig(config) {
+    this._cfg = Object.assign({ ansicht: "voll", navigation_path: "" }, DA_STANDARD, config || {});
+    this._alt = null;
+    this._zeichnen();
+  }
+
+  static getStubConfig() {
+    return { ansicht: "voll" };
+  }
+
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "ansicht", selector: { select: { mode: "dropdown", options: [
+          { value: "voll", label: "Voll: heute, gestern, Serien, Rekorde, Sammlung" },
+          { value: "kompakt", label: "Kompakt: nur die aktuellen Abzeichen als Leiste" }] } } },
+        { name: "navigation_path", selector: { navigation: {} } },
+        { name: "statistik_praefix", selector: { text: {} } },
+        { name: "sensor_praefix", selector: { text: {} } },
+      ],
+      computeLabel: (s) => ({ ansicht: "Ansicht", navigation_path: "Beim Antippen öffnen (nur kompakt)",
+        statistik_praefix: "Statistik-Präfix der Tageswerte", sensor_praefix: "Präfix der Sensoren für heute" })[s.name],
+    };
+  }
+
+  getCardSize() {
+    return this._cfg && this._cfg.ansicht === "kompakt" ? 1 : 12;
+  }
+
+  getGridOptions() {
+    return this._cfg && this._cfg.ansicht === "kompakt" ? { columns: "full", min_columns: 4 } : { columns: "full", min_columns: 6 };
+  }
+
+  _zeichnen() {
+    if (!this.shadowRoot || !this._cfg) return;
+    const kompakt = this._cfg.ansicht === "kompakt";
+    const status = this._status();
+    if (status) {
+      this._karte(status, kompakt ? "kompakt" : "");
+      return;
+    }
+    const an = this._analyse();
+    if (kompakt) this._kompakt(an);
+    else this._voll(an);
+  }
+
+  _kompakt(an) {
+    // je Gruppe höchstens 4 Abzeichen (die wichtigsten zuerst), der Rest als „+n“
+    const chips = (liste, neu) => liste.slice(0, 4).map((a) => daChip(a, neu)).join("") +
+      (liste.length > 4 ? `<span class="abz plus" title="${daEsc(liste.slice(4).map((a) => DA_ABZ[a.id].name).join(", "))}">+${liste.length - 4}</span>` : "");
+    const teile = [];
+    const h = an.heuteAn;
+    if (h && h.abz.length) teile.push(`<div class="kg"><span class="kl">Heute</span>${chips(h.abz, false)}</div>`);
+    const l = an.letzter;
+    if (l) {
+      const wann = daGross(daTagText(l.g.key, an.heute));
+      const inhalt = l.abz.length ? chips(l.abz, true) : `<span class="leer">${l.g.gueltig ?
+        "keine Abzeichen · " + daFmt(l.g.tir, 1, 0) + " % im Zielbereich" : "zu wenig Sensordaten"}</span>`;
+      teile.push(`<div class="kg"><span class="kl">${daEsc(wann)}</span>${inhalt}</div>`);
+      if (!l.abz.length && !(h && h.abz.length)) {
+        // zuletzt verdiente Abzeichen der vergangenen Woche zeigen
+        for (let i = 1; i <= 6; i++) {
+          const k = daPlus(l.g.key, -i);
+          const e = an.proTag.get(k);
+          if (e && e.abz.length) {
+            teile.push(`<div class="kg"><span class="kl">Zuletzt · ${daEsc(daTagText(k, an.heute))}</span>${chips(e.abz, false)}</div>`);
+            break;
+          }
+        }
+      }
+    }
+    const nav = this._cfg.navigation_path;
+    teile.push(`<span class="mehr">${an.summe} Abzeichen${nav ? `<ha-icon icon="mdi:chevron-right"></ha-icon>` : ""}</span>`);
+    this._karte(`<div class="kz">${teile.join("")}</div>`, "kompakt" + (nav ? " klick" : ""));
+  }
+
+  _gruppe(titel, unter, inhalt) {
+    return `<div class="gruppe"><div class="gt">${daEsc(titel)}${unter ? `<span>${daEsc(unter)}</span>` : ""}</div>${inhalt}</div>`;
+  }
+
+  _voll(an) {
+    const html = [];
+    html.push(`<div class="kopf"><b>Abzeichen</b><span>${an.summe} verdient${an.ersterKey ?
+      " seit " + daKurz(an.ersterKey) + an.ersterKey.slice(0, 4) : ""}</span></div>`);
+
+    // Heute
+    const h = an.heuteAn;
+    let heute;
+    if (!h || h.tir === null) heute = `<div class="leer">Für heute liegen noch keine Werte vor.</div>`;
+    else if (!h.gueltig) {
+      heute = `<div class="leer">Abzeichen für heute gibt es ab 6 Stunden Sensordaten (bisher ${daDauerWerte(h.werte)}).</div>`;
+    } else if (!h.abz.length) {
+      heute = `<div class="leer">Noch keine – bisher ${daFmt(h.tir, 0)} % im Zielbereich.</div>`;
+    } else heute = `<div class="chips">${h.abz.map((a) => daChip(a)).join("")}</div>`;
+    html.push(this._gruppe("Heute", "bisher", heute));
+
+    // Letzter abgeschlossener Tag
+    const l = an.letzter;
+    if (l) {
+      let inhalt;
+      if (!l.g.gueltig) inhalt = `<div class="leer">Zu wenig Sensordaten (${daFmt(l.g.sensor, 0)} %), keine Wertung.</div>`;
+      else if (!l.abz.length) {
+        inhalt = `<div class="leer">Diesmal keine Abzeichen – ${daFmt(l.g.tir, 1, 0)} % im Zielbereich.</div>`;
+      } else inhalt = `<div class="chips">${l.abz.map((a) => daChip(a, true)).join("")}</div>`;
+      html.push(this._gruppe(daGross(daTagText(l.g.key, an.heute)), daTagText(l.g.key, an.heute, true), inhalt));
+    }
+
+    // Letzte Woche
+    const w = an.letzteWoche;
+    if (w && daDiff(w.bis, an.heute) <= 7) {
+      const inhalt = w.abz.length ? `<div class="chips">${w.abz.map((a) => daChip(a, true)).join("")}</div>` :
+        `<div class="leer">Ø ${daFmt(w.tir, 0)} % im Zielbereich – kein Wochen-Abzeichen.</div>`;
+      html.push(this._gruppe("Letzte Woche", daSpanne(w.von, w.bis), inhalt));
+    }
+
+    html.push(this._gruppe("Serien", "", `<div class="liste">${this._serien(an)}</div>`));
+    html.push(this._gruppe("Rekorde", "", `<div class="liste">${this._rekorde(an)}</div>`));
+    html.push(this._gruppe("Sammlung", "so oft verdient", `<div class="samm">${this._sammlung(an)}</div>`));
+    html.push(`<details><summary>So gibt es die Abzeichen</summary><ul>` +
+      DA_REIHE.map((id) => `<li><b>${daEsc(DA_ABZ[id].name)}:</b> ${daEsc(DA_ABZ[id].regel)}</li>`).join("") +
+      `</ul><p>Gewertet werden nur Tage mit mindestens 70 % Sensordaten. Rekorde gibt es erst, wenn mindestens 7 gültige ` +
+      `Tage davor liegen. Abzeichen für heute sind vorläufig (gestrichelt) und gibt es ab 6 Stunden Sensordaten, ` +
+      `einen Rekordkurs ab 12 Stunden.</p></details>`);
+    this._karte(html.join(""));
+  }
+
+  _serien(an) {
+    const zeilen = [];
+    const zeile = (icon, farbe, titel, s, live, ziel) => {
+      const akt = (s.aktuell ? s.aktuell.laenge : 0) + (live ? 1 : 0);
+      const beste = s.beste;
+      const unter = beste ? "Bestserie " + daTageText(beste.laenge) + " · " + daSpanne(beste.von, beste.bis) +
+        (s.aktuell && beste === s.aktuell ? " · läuft gerade" : "") : "noch keine Serie";
+      const zw = `<b>${akt}</b><small>${akt === 1 ? "Tag" : "Tage"} ${live ? "mit heute" : "aktuell"}</small>`;
+      return `<div class="zeile">${daIcon(icon, akt >= ziel ? farbe : "var(--disabled-text-color, #9e9e9e)")}` +
+        `<div class="zl">${daEsc(titel)}<small>${daEsc(unter)}</small></div><div class="zw">${zw}</div></div>`;
+    };
+    const h = an.heuteAn;
+    const weiter = an.letzterKey === an.gestern;
+    const liveZiel = !!(h && h.gueltig && h.tir >= 70 && (weiter || !an.sZiel.aktuell));
+    const liveHypo = !!(h && h.gueltig && h.tbr54 !== null && h.tbr54 < 0.05 && (weiter || !an.sHypo.aktuell));
+    zeilen.push(zeile("mdi:fire", DA_ABZ.serie_ziel.farbe, "Tage in Folge im Zielbereich (mindestens 70 %)", an.sZiel, liveZiel, 3));
+    zeilen.push(zeile("mdi:shield-check-outline", DA_ABZ.serie_hypo.farbe, "Tage in Folge ohne Wert unter 54", an.sHypo, liveHypo, 7));
+    return zeilen.join("");
+  }
+
+  _rekorde(an) {
+    const r = an.rek;
+    const bis = an.letzterKey;
+    const z = [];
+    const zeile = (icon, farbe, titel, unter, wert, einheit) =>
+      `<div class="zeile">${daIcon(icon, farbe)}<div class="zl">${daEsc(titel)}<small>${daEsc(unter)}</small></div>` +
+      `<div class="zw"><b>${wert}</b>${einheit ? ` ${daEsc(einheit)}` : ""}</div></div>`;
+    const seit = (key) => {
+      const n = daDiff(key, bis);
+      return daTagText(key, an.heute, true) + (n <= 0 ? " · neu" : " · seit " + (n === 1 ? "1 Tag" : n + " Tagen") + " ungeschlagen");
+    };
+    if (r.ziel) z.push(zeile("mdi:trophy", DA_ABZ.rekord_ziel.farbe, "Bester Tag im Zielbereich", seit(r.ziel.key), daFmt(r.ziel.wert, 1, 0), "%"));
+    if (r.insulin) z.push(zeile("mdi:feather", DA_ABZ.rekord_insulin.farbe, "Wenigstes Insulin an einem Tag", seit(r.insulin.key), daFmt(r.insulin.wert, 1, 0), "IE"));
+    if (r.cv) z.push(zeile("mdi:scale-balance", DA_ABZ.rekord_cv.farbe, "Stabilster Tag (Variationskoeffizient)", seit(r.cv.key), daFmt(r.cv.wert, 1, 0), "%"));
+    if (an.sZiel.beste) {
+      const b = an.sZiel.beste;
+      z.push(zeile("mdi:fire", DA_ABZ.serie_ziel.farbe, "Längste Serie im Zielbereich", daSpanne(b.von, b.bis), b.laenge, b.laenge === 1 ? "Tag" : "Tage"));
+    }
+    if (an.sHypo.beste) {
+      const b = an.sHypo.beste;
+      z.push(zeile("mdi:shield-check-outline", DA_ABZ.serie_hypo.farbe, "Längste Serie ohne Wert unter 54", daSpanne(b.von, b.bis), b.laenge, b.laenge === 1 ? "Tag" : "Tage"));
+    }
+    if (r.woche) z.push(zeile("mdi:calendar-star", DA_ABZ.woche_best.farbe, "Beste Woche", daSpanne(r.woche.von, r.woche.bis), daFmt(r.woche.wert, 1, 0), "%"));
+    if (r.monat) {
+      const [j, m] = r.monat.key.split("-");
+      const laeuft = r.monat.key === an.heute.slice(0, 7);
+      z.push(zeile("mdi:calendar-month-outline", "#00897b", "Bester Monat", DA_MON_LANG[Number(m) - 1] + " " + j +
+        (laeuft ? " · läuft noch" : "") + " · " + r.monat.n + " Tage", daFmt(r.monat.wert, 1, 0), "%"));
+    }
+    if (r.abz) z.push(zeile("mdi:medal", "#c2185b", "Meiste Abzeichen an einem Tag", daTagText(r.abz.key, an.heute, true), r.abz.wert, ""));
+    return z.join("") || `<div class="leer">Noch keine Rekorde.</div>`;
+  }
+
+  _sammlung(an) {
+    return DA_REIHE.map((id) => {
+      const d = DA_ABZ[id];
+      const z = an.zaehler[id];
+      const n = z ? z.n : 0;
+      const frisch = z && z.zuletzt && daDiff(z.zuletzt, an.heute) <= 1;
+      const stufen = d.stufen && z ? `<span class="st">${[3, 2, 1].map((s) =>
+        `<span title="${DA_STUFEN[s].name}"><i style="background:${DA_STUFEN[s].farbe}"></i>${z.st[s]}</span>`).join("")}</span>` : "";
+      const zuletzt = z && z.zuletzt ? "zuletzt " + daTagText(z.zuletzt, an.heute) : "noch nie";
+      return `<div class="sk${n ? "" : " nie"}${frisch ? " frisch" : ""}" style="--f:${d.farbe}" title="${daEsc(d.regel)}">` +
+        daIcon(d.icon, d.farbe) + `<b>${daEsc(d.name)}</b><span class="anz">${n}×</span>${stufen}<small>${daEsc(zuletzt)}</small></div>`;
+    }).join("");
+  }
+}
+
+// ----- Karte: Kalender --------------------------------------------------------------------------------------------
+
+class DiabetesKalender extends DaBasis {
+  constructor() {
+    super();
+    this.shadowRoot.addEventListener("click", (ev) => {
+      const z = ev.target.closest("[data-k]");
+      if (z) {
+        this._wahl = z.dataset.k;
+        this._zeichnen();
+      }
+    });
+  }
+
+  setConfig(config) {
+    this._cfg = Object.assign({ wochen: 13 }, DA_STANDARD, config || {});
+    this._alt = null;
+    this._zeichnen();
+  }
+
+  static getStubConfig() {
+    return { wochen: 13 };
+  }
+
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "wochen", selector: { number: { min: 4, max: 53, mode: "box" } } },
+        { name: "statistik_praefix", selector: { text: {} } },
+        { name: "sensor_praefix", selector: { text: {} } },
+      ],
+      computeLabel: (s) => ({ wochen: "Wochen im Kalender", statistik_praefix: "Statistik-Präfix der Tageswerte",
+        sensor_praefix: "Präfix der Sensoren für heute" })[s.name],
+    };
+  }
+
+  getCardSize() {
+    return 9;
+  }
+
+  _css() {
+    return `
+.kal { display: grid; grid-template-columns: 22px repeat(var(--w), minmax(0, 32px)); gap: 3px; justify-content: center;
+  margin-top: 6px; }
+.mon { font-size: .7em; color: var(--secondary-text-color); white-space: nowrap; overflow: visible; height: 1.3em; }
+.wt { font-size: .68em; color: var(--secondary-text-color); display: flex; align-items: center; }
+.z { font: inherit; aspect-ratio: 1; border-radius: 5px; border: 0; padding: 0; margin: 0; background: var(--z);
+  cursor: pointer; display: flex; align-items: center; justify-content: center; color: #fff; position: relative;
+  min-width: 0; }
+.z.leer { background: transparent; box-shadow: inset 0 0 0 1px var(--divider-color, rgba(127,127,127,.35)); cursor: default; }
+.z.zuk { visibility: hidden; }
+.z.heute { box-shadow: inset 0 0 0 2px var(--primary-text-color); }
+.z.heute.leer { box-shadow: inset 0 0 0 2px var(--divider-color, rgba(127,127,127,.5)); }
+.z.wahl { outline: 2px solid var(--primary-color); outline-offset: 1px; z-index: 1; }
+.z i { font-style: normal; font-size: 10px; line-height: 1; text-shadow: 0 0 2px rgba(0,0,0,.5); }
+.leg { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 10px; margin-top: 8px; font-size: .72em;
+  color: var(--secondary-text-color); }
+.leg span { display: inline-flex; align-items: center; gap: 4px; }
+.leg i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.tag { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--secondary-background-color, rgba(127,127,127,.08)); }
+.tag .tk { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.tag .tk b { font-weight: 600; }
+.tag .tk span { font-size: .8em; color: var(--secondary-text-color); }
+.tag .tw { display: flex; align-items: baseline; gap: 6px; margin: 2px 0 8px; }
+.tag .tw b { font-size: 1.9em; font-weight: 700; line-height: 1; }
+.tag .tw span { font-size: .84em; color: var(--secondary-text-color); }
+.tag .ti { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 6px 12px; margin: 10px 0 2px; font-size: .82em; }
+.tag .ti div { display: flex; flex-direction: column; }
+.tag .ti small { color: var(--secondary-text-color); font-size: .86em; }
+.tag .ti b { font-weight: 600; }
+.tag .chips { margin-top: 10px; }
+.wtag { position: relative; display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; height: 112px; margin-top: 4px; }
+.wtag .ziellinie { position: absolute; left: 0; right: 0; bottom: calc(16px + (100% - 32px) * .7);
+  border-top: 1px dashed var(--secondary-text-color); opacity: .5; }
+.wtag .s { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px; height: 100%; min-width: 0; }
+.wtag .s .sb { width: 70%; max-width: 34px; border-radius: 5px 5px 2px 2px; background: var(--c); flex: none; }
+.wtag .s b { font-size: .72em; font-weight: 600; line-height: 14px; height: 14px; }
+.wtag .s span { font-size: .72em; color: var(--secondary-text-color); line-height: 14px; height: 14px; }
+.fazit { font-size: .84em; margin: 8px 2px 0; line-height: 1.4; }
+`;
+  }
+
+  _zeichnen() {
+    if (!this.shadowRoot || !this._cfg) return;
+    const status = this._status();
+    if (status) {
+      this._karte(status);
+      return;
+    }
+    const an = this._analyse();
+    const heute = an.heute;
+    const wochen = Math.max(4, Math.min(53, Math.round(daZahl(this._cfg.wochen) || 13)));
+    const endeMo = daPlus(heute, -daWt(heute));
+    const startMo = daPlus(endeMo, -(wochen - 1) * 7);
+    const h = an.heuteAn;
+    const tagDaten = (k) => {
+      if (k === heute) return h && h.gueltig ? { g: h, abz: h.abz } : null;
+      return an.proTag.get(k) || null;
+    };
+    if (!this._wahl || this._wahl > heute) this._wahl = an.letzterKey || heute;
+
+    let k = `<div class="kal" style="--w:${wochen}"><span></span>`;
+    for (let w = 0; w < wochen; w++) {
+      const mo = daPlus(startMo, w * 7);
+      let label = "";
+      for (let i = 0; i < 7; i++) {
+        const t = daPlus(mo, i);
+        if (t.endsWith("-01")) label = DA_MON[Number(t.slice(5, 7)) - 1];
+      }
+      if (w === 0 && !label) label = DA_MON[Number(daPlus(mo, 6).slice(5, 7)) - 1];
+      k += `<span class="mon">${label}</span>`;
+    }
+    for (let wt = 0; wt < 7; wt++) {
+      k += `<span class="wt">${wt % 2 === 0 ? DA_WT[wt] : ""}</span>`;
+      for (let w = 0; w < wochen; w++) {
+        const t = daPlus(startMo, w * 7 + wt);
+        if (t > heute) {
+          k += `<span class="z zuk"></span>`;
+          continue;
+        }
+        const e = tagDaten(t);
+        const cls = (t === heute ? " heute" : "") + (t === this._wahl ? " wahl" : "");
+        if (!e || !e.g.gueltig) {
+          const grund = t === heute ? "heute, noch zu wenig Sensordaten" : daTagText(t, heute, true) + ": keine Wertung";
+          k += `<span class="z leer${cls}" title="${daEsc(grund)}"></span>`;
+          continue;
+        }
+        const stern = e.abz.some((a) => a.id === "alle") ? "★" : e.abz.some((a) => a.id === "rekord_ziel" && a.rekord) ? "◆" : "";
+        const titel = daTagText(t, heute, true) + ": " + daFmt(e.g.tir, 1, 0) + " % im Zielbereich" + (t === heute ? " (bisher)" : "");
+        k += `<button class="z${cls}" style="--z:${daTirFarbe(e.g.tir)}${t === heute ? ";opacity:.75" : ""}" data-k="${t}" ` +
+          `title="${daEsc(titel)}" aria-label="${daEsc(titel)}">${stern ? `<i>${stern}</i>` : ""}</button>`;
+      }
+    }
+    k += `</div>`;
+    const leg = `<div class="leg">` + [["< 50", "#e53935"], ["50–69", "#fb8c00"], ["70–79", "#9ccc65"], ["80–89", "#43a047"],
+      ["≥ 90 %", "#1b5e20"]].map(([t, f]) => `<span><i style="background:${f}"></i>${t}</span>`).join("") +
+      `<span>★ alle Ziele</span><span>◆ Rekord</span></div>`;
+
+    const html = [`<div class="kopf"><b>Zeit im Zielbereich je Tag</b><span>${daSpanne(startMo, daPlus(endeMo, 6))}</span></div>`,
+      k, leg, this._tag(tagDaten(this._wahl), this._wahl, heute), this._wochentage(an)];
+    this._karte(html.join(""));
+  }
+
+  _tag(e, key, heute) {
+    if (!e) return `<div class="tag"><div class="leer">${daEsc(daTagText(key, heute, true))}: keine Werte.</div></div>`;
+    const g = e.g;
+    const live = key === heute;
+    const info = [];
+    const feld = (t, w) => info.push(`<div><small>${daEsc(t)}</small><b>${w}</b></div>`);
+    feld("unter 70 / unter 54", daFmt(g.tbr, 1, 0) + " % / " + daFmt(g.tbr54, 1, 0) + " %");
+    feld("über 180 / über 250", daFmt(g.tar, 1, 0) + " % / " + daFmt(g.tar250, 1, 0) + " %");
+    feld("Ø Glukose · CV", daFmt(g.mittel, 0) + " mg/dL · " + daFmt(g.cv, 1, 0) + " %");
+    feld("Insulin", daFmt(g.insulin, 1, 0) + " IE" + (g.basal !== null && g.bolus !== null ?
+      ` <small>(Basal ${daFmt(g.basal, 1, 0)} · Bolus ${daFmt(g.bolus, 1, 0)})</small>` : ""));
+    feld("Kohlenhydrate", daFmt(g.kh, 0) + " g");
+    feld("Alarme", daFmt(g.alarme, 0));
+    if (!live && g.sensor !== null) feld("Sensordaten", daFmt(g.sensor, 0) + " %");
+    const abz = e.abz.length ? `<div class="chips">${e.abz.map((a) => daChip(a)).join("")}</div>` :
+      `<div class="leer" style="margin-top:10px">Keine Abzeichen an diesem Tag.</div>`;
+    const nah = daDiff(key, heute) <= 2;
+    const datum = DA_WT_LANG[daWt(key)] + ", " + daKurz(key) + key.slice(0, 4);
+    return `<div class="tag"><div class="tk"><b>${daEsc(nah ? daGross(daTagText(key, heute)) : datum)}</b>` +
+      `<span>${daEsc((nah ? datum : "") + (live ? " · bisher" : ""))}</span></div>` +
+      `<div class="tw"><b style="color:${daTirFarbe(g.tir)}">${daFmt(g.tir, 1, 0)} %</b><span>im Zielbereich 70–180</span></div>` +
+      daBereichsBalken(g) + `<div class="ti">${info.join("")}</div>${abz}</div>`;
+  }
+
+  _wochentage(an) {
+    const s = [0, 0, 0, 0, 0, 0, 0];
+    const n = [0, 0, 0, 0, 0, 0, 0];
+    for (const g of an.gueltig) {
+      const wt = daWt(g.key);
+      s[wt] += g.tir;
+      n[wt]++;
+    }
+    const m = s.map((x, i) => (n[i] ? x / n[i] : null));
+    const da = m.filter((x) => x !== null);
+    if (da.length < 7) return "";
+    const max = Math.max(...da);
+    const min = Math.min(...da);
+    const saeulen = m.map((v, i) => {
+      const farbe = v === max ? "#43a047" : v === min ? "#fb8c00" : "var(--secondary-text-color)";
+      return `<div class="s" title="${DA_WT_LANG[i]}: Ø ${daFmt(v, 1, 0)} % aus ${n[i]} Tagen"><b>${daFmt(v, 0)}</b>` +
+        `<div class="sb" style="--c:${farbe};height:calc((100% - 32px) * ${(v / 100).toFixed(3)});${farbe.startsWith("var") ? "opacity:.45" : ""}"></div>` +
+        `<span>${DA_WT[i]}</span></div>`;
+    }).join("");
+    const iMax = m.indexOf(max);
+    const iMin = m.indexOf(min);
+    return `<div class="gruppe"><div class="gt">Wochentage<span>Ø Zielbereich seit ${daKurz(an.ersterKey)}, Linie = 70 %</span></div>` +
+      `<div class="wtag"><div class="ziellinie"></div>${saeulen}</div>` +
+      `<div class="fazit">Am besten läuft der <b>${DA_WT_LANG[iMax]}</b> (Ø ${daFmt(max, 0)} %), am schwächsten der ` +
+      `<b>${DA_WT_LANG[iMin]}</b> (Ø ${daFmt(min, 0)} %).</div></div>`;
+  }
+}
+
+// ----- Karte: Tagesprofil (AGP) -----------------------------------------------------------------------------------
+
+function daPerzentil(sortiert, p) {
+  const i = (p / 100) * (sortiert.length - 1);
+  const lo = Math.floor(i);
+  const hi = Math.ceil(i);
+  return sortiert[lo] + (sortiert[hi] - sortiert[lo]) * (i - lo);
+}
+
+/** 5-Minuten-Werte → Perzentile je Viertelstunde, Bereiche je Stunde, Kennzahlen, heutiger Verlauf. */
+function daProfil(rows, tz, heute, faktor) {
+  const bins = Array.from({ length: 96 }, () => []);
+  const stunden = Array.from({ length: 24 }, () => [0, 0, 0, 0, 0]);
+  const kat = [0, 0, 0, 0, 0];
+  const heuteP = [];
+  let n = 0;
+  let summe = 0;
+  let summeQ = 0;
+  for (const r of rows) {
+    let v = daZahl(r.mean);
+    if (v === null || v <= 0) continue;
+    v *= faktor;
+    const t = daTeile(daMs(r.start) + 150000, tz);
+    const min = t.h * 60 + t.m;
+    bins[Math.floor(min / 15)].push(v);
+    const k = v < 54 ? 0 : v < 70 ? 1 : v <= 180 ? 2 : v <= 250 ? 3 : 4;
+    stunden[t.h][k]++;
+    kat[k]++;
+    n++;
+    summe += v;
+    summeQ += v * v;
+    if (t.key === heute) heuteP.push([min, v]);
+  }
+  const pz = [5, 25, 50, 75, 95];
+  const roh = bins.map((b) => (b.length >= 3 ? pz.map((p) => daPerzentil(b.sort((x, y) => x - y), p)) : null));
+  const gew = [1, 2, 3, 2, 1];
+  const glatt = roh.map((x, i) => {
+    if (!x) return null;
+    const s = [0, 0, 0, 0, 0];
+    let ws = 0;
+    for (let j = -2; j <= 2; j++) {
+      const y = roh[(i + j + 96) % 96];
+      if (!y) continue;
+      ws += gew[j + 2];
+      for (let q = 0; q < 5; q++) s[q] += y[q] * gew[j + 2];
+    }
+    return s.map((v) => v / ws);
+  });
+  const mittel = n ? summe / n : null;
+  const sd = n > 1 ? Math.sqrt(Math.max(0, summeQ / n - mittel * mittel)) : null;
+  return { glatt, stunden, kat, heuteP, n, mittel, sd, cv: mittel ? (sd / mittel) * 100 : null };
+}
+
+/** Stundenfenster (über Mitternacht hinweg) mit dem höchsten Anteil; anteil(c) → [Zähler, Nenner]. */
+function daFenster(stunden, breite, anteil) {
+  let best = null;
+  for (let s = 0; s < 24; s++) {
+    let z = 0;
+    let nn = 0;
+    for (let j = 0; j < breite; j++) {
+      const [a, b] = anteil(stunden[(s + j) % 24]);
+      z += a;
+      nn += b;
+    }
+    if (nn < breite * 12) continue;
+    const p = (z / nn) * 100;
+    if (!best || p > best.p) best = { von: s, bis: (s + breite) % 24 || 24, p };
+  }
+  return best;
+}
+
+const DA_SVG_SCHRIFT = `font-size="11" fill="currentColor"`;
+
+class DiabetesTagesprofil extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._breite = 0;
+  }
+
+  setConfig(config) {
+    const c = Object.assign({ entity: "sensor.yourloops_glukose", tage: 7, heute_zeigen: true, titel: "" }, config || {});
+    c.tage = Math.max(1, Math.min(10, Math.round(daZahl(c.tage) || 7)));
+    const neu = !this._cfg || c.entity !== this._cfg.entity || c.tage !== this._cfg.tage;
+    this._cfg = c;
+    if (neu) {
+      this._profil = null;
+      this._ladeZeit = 0;
+    }
+    this._laden();
+    this._zeichnen();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._laden();
+  }
+
+  connectedCallback() {
+    if (!this._ro && window.ResizeObserver) {
+      this._ro = new ResizeObserver((e) => {
+        const b = Math.round(e[0].contentRect.width);
+        if (b && Math.abs(b - this._breite) > 8) {
+          this._breite = b;
+          this._zeichnen();
+        }
+      });
+    }
+    if (this._ro) this._ro.observe(this);
+    clearInterval(this._takt);
+    this._takt = setInterval(() => this._laden(), DA_MIN);
+  }
+
+  disconnectedCallback() {
+    if (this._ro) this._ro.disconnect();
+    clearInterval(this._takt);
+  }
+
+  getCardSize() {
+    return 8;
+  }
+
+  getGridOptions() {
+    return { columns: "full", min_columns: 6 };
+  }
+
+  static getStubConfig() {
+    return { entity: "sensor.yourloops_glukose", tage: 7 };
+  }
+
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "entity", required: true, selector: { entity: { domain: "sensor" } } },
+        { name: "tage", selector: { number: { min: 1, max: 10, mode: "slider" } } },
+        { name: "heute_zeigen", selector: { boolean: {} } },
+        { name: "titel", selector: { text: {} } },
+      ],
+      computeLabel: (s) => ({ entity: "Glukosesensor (mit Statistik)", tage: "Tage (höchstens 10)",
+        heute_zeigen: "Heutigen Verlauf einzeichnen", titel: "Überschrift (optional)" })[s.name],
+    };
+  }
+
+  /** 5-Minuten-Statistik holen, höchstens alle 5 Minuten. */
+  _laden() {
+    if (!this._hass || !this._cfg || this._laedt) return;
+    if (this._ladeZeit && Date.now() - this._ladeZeit < 5 * DA_MIN) return;
+    this._laedt = true;
+    this._ladeZeit = Date.now();
+    const c = this._cfg;
+    const tz = daTz(this._hass);
+    this._hass.callWS({
+      type: "recorder/statistics_during_period",
+      start_time: new Date(Date.now() - c.tage * DA_TAG).toISOString(),
+      statistic_ids: [c.entity],
+      period: "5minute",
+      types: ["mean"],
+    }).then((res) => {
+      const st = this._hass.states[c.entity];
+      const einheit = (st && st.attributes && st.attributes.unit_of_measurement) || "mg/dL";
+      const faktor = /mmol/i.test(einheit) ? 18.0182 : 1;
+      this._profil = daProfil((res && res[c.entity]) || [], tz, daTeile(Date.now(), tz).key, faktor);
+      this._fehler = null;
+    }).catch((e) => {
+      this._fehler = "Statistik nicht lesbar: " + ((e && (e.message || e.code)) || e);
+    }).finally(() => {
+      this._laedt = false;
+      this._zeichnen();
+    });
+  }
+
+  _zeichnen() {
+    if (!this.shadowRoot || !this._cfg) return;
+    const c = this._cfg;
+    const st = this._hass && this._hass.states[c.entity];
+    const name = (st && st.attributes && st.attributes.friendly_name) || c.entity;
+    const kopf = `<div class="kopf"><b>${daEsc(c.titel || "Tagesprofil der letzten " + c.tage + (c.tage === 1 ? " 24 Stunden" : " Tage"))}</b>` +
+      `<span>${daEsc(name)}</span></div>`;
+    let inhalt;
+    const p = this._profil;
+    if (this._fehler) inhalt = `<div class="leer fehler">${daEsc(this._fehler)}</div>`;
+    else if (!p) inhalt = `<div class="leer">Tagesprofil wird geladen …</div>`;
+    else if (p.n < 288) inhalt = `<div class="leer">Zu wenig Werte für ein Tagesprofil (${p.n}).</div>`;
+    else inhalt = this._inhalt(p);
+    this.shadowRoot.innerHTML = `<style>${DA_CSS}${this._css()}</style><ha-card>${kopf}${inhalt}</ha-card>`;
+    if (p && p.n >= 288) this._interaktion();
+  }
+
+  _css() {
+    return `
+.kenn { display: flex; flex-wrap: wrap; gap: 3px 14px; font-size: .8em; color: var(--secondary-text-color); margin: 2px 2px 6px; }
+.kenn b { color: var(--primary-text-color); font-weight: 600; }
+.diag { position: relative; touch-action: pan-y; color: var(--secondary-text-color); }
+.diag svg { display: block; width: 100%; overflow: visible; }
+.tip { position: absolute; top: 0; pointer-events: none; background: var(--card-background-color, #fff);
+  color: var(--primary-text-color); border: 1px solid var(--divider-color, rgba(127,127,127,.3)); border-radius: 8px;
+  padding: 5px 8px; font-size: .76em; line-height: 1.35; box-shadow: 0 2px 8px rgba(0,0,0,.18); white-space: nowrap;
+  transform: translateX(-50%); display: none; z-index: 2; }
+.tip b { font-weight: 600; }
+.leg { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: .72em; color: var(--secondary-text-color); margin: 4px 2px 0; }
+.leg span { display: inline-flex; align-items: center; gap: 4px; }
+.leg i { width: 12px; height: 9px; border-radius: 2px; display: inline-block; }
+.leg i.linie { height: 3px; border-radius: 2px; }
+.hinw { display: flex; flex-direction: column; gap: 7px; margin: 12px 2px 0; font-size: .86em; line-height: 1.35; }
+.hinw div { display: flex; align-items: center; gap: 9px; }
+.hinw .ic { width: 26px; height: 26px; }
+.hinw .ic ha-icon { --mdc-icon-size: 16px; }
+.unter { font-size: .8em; font-weight: 600; color: var(--secondary-text-color); text-transform: uppercase;
+  letter-spacing: .04em; margin: 14px 2px 4px; }
+`;
+  }
+
+  _inhalt(p) {
+    const c = this._cfg;
+    const W = Math.max(280, this._breite ? this._breite - 28 : 560);
+    this._W = W;
+    const ges = p.kat.reduce((s, x) => s + x, 0) || 1;
+    const pr = (i) => (p.kat[i] / ges) * 100;
+    const abdeckung = Math.min(100, (p.n / (c.tage * 288)) * 100);
+    const kenn = `<div class="kenn"><span>Zielbereich <b>${daFmt(pr(2), 0)} %</b></span>` +
+      `<span>unter 70 <b>${daFmt(pr(0) + pr(1), 1, 0)} %</b></span><span>über 180 <b>${daFmt(pr(3) + pr(4), 0)} %</b></span>` +
+      `<span>Ø <b>${daFmt(p.mittel, 0)} mg/dL</b></span><span>CV <b>${daFmt(p.cv, 1, 0)} %</b></span>` +
+      `<span>Daten <b>${daFmt(abdeckung, 0)} %</b></span></div>`;
+    const leg = `<div class="leg"><span><i style="background:rgba(30,136,229,.2)"></i>90 % der Werte</span>` +
+      `<span><i style="background:rgba(30,136,229,.45)"></i>50 % der Werte</span>` +
+      `<span><i class="linie" style="background:#1565c0"></i>Median</span>` +
+      (c.heute_zeigen && p.heuteP.length ? `<span><i class="linie" style="background:var(--primary-text-color);opacity:.7"></i>heute</span>` : "") +
+      `<span><i style="background:rgba(67,160,71,.18)"></i>Zielbereich 70–180</span></div>`;
+    const leg2 = `<div class="leg">` + DA_BEREICHE.map((b) => `<span><i style="background:${b.farbe}"></i>${b.name}</span>`).join("") + `</div>`;
+    return kenn + `<div class="diag" id="agp">${this._agp(p, W)}<div class="tip"></div></div>` + leg +
+      `<div class="unter">Zielbereich nach Uhrzeit</div>` +
+      `<div class="diag" id="std">${this._stunden(p, W)}<div class="tip"></div></div>` + leg2 + this._hinweise(p);
+  }
+
+  _agp(p, W) {
+    const H = Math.round(Math.max(180, Math.min(300, W * 0.46)));
+    const L = 30;
+    const R = 6;
+    const T = 8;
+    const B = 20;
+    const yMin = 40;
+    const yMax = 350;
+    const x = (min) => L + (min / 1440) * (W - L - R);
+    const y = (v) => T + (1 - (Math.min(yMax, Math.max(yMin, v)) - yMin) / (yMax - yMin)) * (H - T - B);
+    this._agpGeo = { L, R, T, B, H, x, y };
+    const t = [];
+    t.push(`<rect x="${L}" y="${y(180)}" width="${W - L - R}" height="${y(70) - y(180)}" fill="rgba(67,160,71,.13)"/>`);
+    for (const [v, farbe, strich] of [[54, "#e53935", "3 3"], [70, "#43a047", ""], [180, "#43a047", ""], [250, "#ef6c00", "3 3"]]) {
+      t.push(`<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="${farbe}" stroke-width="1"${strich ? ` stroke-dasharray="${strich}"` : ""} opacity=".8"/>`);
+      if (v !== 54) t.push(`<text x="${L - 4}" y="${y(v) + 3.5}" text-anchor="end" ${DA_SVG_SCHRIFT}>${v}</text>`);
+    }
+    t.push(`<text x="${L - 4}" y="${y(yMax) + 8}" text-anchor="end" ${DA_SVG_SCHRIFT}>${yMax}</text>`);
+    for (let h = 0; h <= 24; h += 3) {
+      t.push(`<line x1="${x(h * 60)}" x2="${x(h * 60)}" y1="${T}" y2="${H - B}" stroke="currentColor" opacity=".12"/>`);
+      if (h < 24 || W > 420) {
+        t.push(`<text x="${x(h * 60)}" y="${H - 5}" text-anchor="${h === 0 ? "start" : h === 24 ? "end" : "middle"}" ${DA_SVG_SCHRIFT}>${h}${W > 420 ? ":00" : ""}</text>`);
+      }
+    }
+    // Punkte je Viertelstunde, an den Rändern über Mitternacht geschlossen
+    const g = p.glatt;
+    const pkt = [];
+    const rand = g[0] && g[95] ? g[0].map((v, q) => (v + g[95][q]) / 2) : null;
+    if (rand) pkt.push([0, rand]);
+    g.forEach((v, i) => pkt.push([i * 15 + 7.5, v]));
+    if (rand) pkt.push([1440, rand]);
+    const segmente = [];
+    let seg = [];
+    for (const [m, v] of pkt) {
+      if (v) seg.push([m, v]);
+      else if (seg.length) {
+        segmente.push(seg);
+        seg = [];
+      }
+    }
+    if (seg.length) segmente.push(seg);
+    const band = (s, a, b) => s.map(([m, v]) => `${x(m).toFixed(1)},${y(v[a]).toFixed(1)}`).join(" ") + " " +
+      s.slice().reverse().map(([m, v]) => `${x(m).toFixed(1)},${y(v[b]).toFixed(1)}`).join(" ");
+    for (const s of segmente) {
+      if (s.length < 2) continue;
+      t.push(`<polygon points="${band(s, 4, 0)}" fill="rgba(30,136,229,.2)"/>`);
+      t.push(`<polygon points="${band(s, 3, 1)}" fill="rgba(30,136,229,.42)"/>`);
+      t.push(`<polyline points="${s.map(([m, v]) => `${x(m).toFixed(1)},${y(v[2]).toFixed(1)}`).join(" ")}" fill="none" stroke="#1565c0" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>`);
+    }
+    if (this._cfg.heute_zeigen && p.heuteP.length > 1) {
+      const hp = p.heuteP.slice().sort((a, b) => a[0] - b[0]);
+      let pfad = "";
+      let vorher = null;
+      for (const [m, v] of hp) {
+        pfad += (vorher === null || m - vorher > 20 ? "M" : "L") + x(m).toFixed(1) + "," + y(v).toFixed(1) + " ";
+        vorher = m;
+      }
+      t.push(`<path d="${pfad}" fill="none" stroke="var(--primary-text-color)" stroke-width="1.6" opacity=".7" stroke-linejoin="round"/>`);
+    }
+    t.push(`<line class="fuehrung" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--primary-text-color)" stroke-width="1" opacity="0"/>`);
+    t.push(`<rect class="flaeche" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>`);
+    return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Tagesprofil">${t.join("")}</svg>`;
+  }
+
+  _stunden(p, W) {
+    const H = 104;
+    const L = 30;
+    const R = 6;
+    const T = 4;
+    const B = 18;
+    const bw = (W - L - R) / 24;
+    this._stdGeo = { L, R, bw };
+    const t = [];
+    for (const v of [0, 50, 100]) {
+      const yy = T + (1 - v / 100) * (H - T - B);
+      t.push(`<text x="${L - 4}" y="${yy + 3.5}" text-anchor="end" ${DA_SVG_SCHRIFT}>${v}</text>`);
+    }
+    p.stunden.forEach((c, h) => {
+      const summe = c.reduce((s, x) => s + x, 0);
+      if (!summe) return;
+      let unten = H - B;
+      c.forEach((anz, k) => {
+        if (!anz) return;
+        const hoehe = (anz / summe) * (H - T - B);
+        unten -= hoehe;
+        t.push(`<rect x="${(L + h * bw + 1).toFixed(1)}" y="${unten.toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${hoehe.toFixed(1)}" fill="${DA_BEREICHE[k].farbe}"/>`);
+      });
+    });
+    for (let h = 0; h < 24; h += 3) {
+      t.push(`<text x="${(L + h * bw + bw / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle" ${DA_SVG_SCHRIFT}>${h}</text>`);
+    }
+    t.push(`<rect class="markierung" x="0" y="${T}" width="${bw}" height="${H - T - B}" fill="none" stroke="var(--primary-text-color)" stroke-width="1.5" rx="2" opacity="0"/>`);
+    t.push(`<rect class="flaeche" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>`);
+    return `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Zielbereich nach Uhrzeit">${t.join("")}</svg>`;
+  }
+
+  _hinweise(p) {
+    const summe = (c) => c.reduce((s, x) => s + x, 0);
+    const hoch = daFenster(p.stunden, 2, (c) => [c[3] + c[4], summe(c)]);
+    const tief = daFenster(p.stunden, 2, (c) => [c[0] + c[1], summe(c)]);
+    const gut = daFenster(p.stunden, 3, (c) => [c[2], summe(c)]);
+    const z = [];
+    const zeile = (icon, farbe, text) => z.push(`<div>${daIcon(icon, farbe)}<span>${text}</span></div>`);
+    if (hoch && hoch.p >= 25) {
+      zeile("mdi:arrow-up-bold", "#ef6c00", `Am häufigsten zu hoch: <b>${hoch.von}–${hoch.bis} Uhr</b> – über 180 in ${daFmt(hoch.p, 0)} % der Zeit`);
+    }
+    if (tief && tief.p >= 4) {
+      zeile("mdi:arrow-down-bold", "#e53935", `Am häufigsten zu niedrig: <b>${tief.von}–${tief.bis} Uhr</b> – unter 70 in ${daFmt(tief.p, 0)} % der Zeit`);
+    }
+    if (gut) zeile("mdi:check-bold", "#43a047", `Am besten im Ziel: <b>${gut.von}–${gut.bis} Uhr</b> – ${daFmt(gut.p, 0)} % im Zielbereich`);
+    return z.length ? `<div class="hinw">${z.join("")}</div>` : "";
+  }
+
+  _interaktion() {
+    const p = this._profil;
+    const agp = this.shadowRoot.getElementById("agp");
+    const std = this.shadowRoot.getElementById("std");
+    if (agp) {
+      const svg = agp.querySelector("svg");
+      const tip = agp.querySelector(".tip");
+      const linie = svg.querySelector(".fuehrung");
+      const geo = this._agpGeo;
+      const zeige = (ev) => {
+        const r = svg.getBoundingClientRect();
+        const sx = ((ev.clientX - r.left) / r.width) * this._W;
+        const min = Math.max(0, Math.min(1439, ((sx - geo.L) / (this._W - geo.L - geo.R)) * 1440));
+        const i = Math.floor(min / 15);
+        const v = p.glatt[i];
+        if (!v) {
+          tip.style.display = "none";
+          return;
+        }
+        const von = i * 15;
+        const uhr = (m) => String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+        let heute = "";
+        if (this._cfg.heute_zeigen && p.heuteP.length) {
+          const nah = p.heuteP.filter(([m]) => m >= von && m < von + 15);
+          if (nah.length) heute = `<br>heute <b>${daFmt(nah[nah.length - 1][1], 0)}</b>`;
+        }
+        tip.innerHTML = `${uhr(von)}–${uhr(von + 15)} Uhr<br>Median <b>${daFmt(v[2], 0)}</b> mg/dL<br>` +
+          `50 %: ${daFmt(v[1], 0)}–${daFmt(v[3], 0)} · 90 %: ${daFmt(v[0], 0)}–${daFmt(v[4], 0)}${heute}`;
+        tip.style.display = "block";
+        const px = geo.x(von + 7.5);
+        tip.style.left = Math.max(70, Math.min(this._W - 70, px)) / this._W * 100 + "%";
+        linie.setAttribute("x1", px);
+        linie.setAttribute("x2", px);
+        linie.setAttribute("opacity", ".35");
+      };
+      const weg = () => {
+        tip.style.display = "none";
+        linie.setAttribute("opacity", "0");
+      };
+      svg.addEventListener("pointermove", zeige);
+      svg.addEventListener("pointerdown", zeige);
+      svg.addEventListener("pointerleave", (ev) => {
+        if (ev.pointerType === "mouse") weg();
+      });
+    }
+    if (std) {
+      const svg = std.querySelector("svg");
+      const tip = std.querySelector(".tip");
+      const mark = svg.querySelector(".markierung");
+      const geo = this._stdGeo;
+      const zeige = (ev) => {
+        const r = svg.getBoundingClientRect();
+        const sx = ((ev.clientX - r.left) / r.width) * this._W;
+        const h = Math.max(0, Math.min(23, Math.floor((sx - geo.L) / geo.bw)));
+        const c = p.stunden[h];
+        const s = c.reduce((a, b) => a + b, 0);
+        if (!s) {
+          tip.style.display = "none";
+          return;
+        }
+        const pr = (k) => daFmt(((k.reduce((a, i) => a + c[i], 0)) / s) * 100, 0);
+        tip.innerHTML = `${h}–${h + 1} Uhr<br>im Ziel <b>${pr([2])} %</b><br>über 180: ${pr([3, 4])} % · unter 70: ${pr([0, 1])} %`;
+        tip.style.display = "block";
+        const px = geo.L + h * geo.bw + geo.bw / 2;
+        tip.style.left = Math.max(70, Math.min(this._W - 70, px)) / this._W * 100 + "%";
+        tip.style.top = "-52px";
+        mark.setAttribute("x", geo.L + h * geo.bw);
+        mark.setAttribute("opacity", ".8");
+      };
+      const weg = () => {
+        tip.style.display = "none";
+        mark.setAttribute("opacity", "0");
+      };
+      svg.addEventListener("pointermove", zeige);
+      svg.addEventListener("pointerdown", zeige);
+      svg.addEventListener("pointerleave", (ev) => {
+        if (ev.pointerType === "mouse") weg();
+      });
+    }
+  }
+}
+
+// ----- Anmelden ---------------------------------------------------------------------------------------------------
+
+const DA_KARTEN = [
+  ["diabetes-abzeichen", DiabetesAbzeichen, "Diabetes: Abzeichen und Rekorde",
+    "Abzeichen für heute und gestern, Serien, Rekorde und Sammlung aus den YourLoops-Tageswerten"],
+  ["diabetes-kalender", DiabetesKalender, "Diabetes: Kalender",
+    "Jeder Tag gefärbt nach Zeit im Zielbereich, Tagesdetails und Schnitt je Wochentag"],
+  ["diabetes-tagesprofil", DiabetesTagesprofil, "Diabetes: Tagesprofil (AGP)",
+    "Median und Streuung der Glukose nach Uhrzeit und Zielbereich je Stunde"],
+];
+window.customCards = window.customCards || [];
+for (const [typ, klasse, name, beschreibung] of DA_KARTEN) {
+  if (!customElements.get(typ)) {
+    customElements.define(typ, klasse);
+    window.customCards.push({ type: typ, name, description: beschreibung, preview: false });
+  }
+}
+console.info("%c DIABETES-AUSWERTUNG %c " + DA_VERSION, "background:#d4a106;color:#fff", "");

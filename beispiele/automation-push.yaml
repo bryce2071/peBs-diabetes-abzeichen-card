@@ -1,0 +1,33 @@
+# Push-Meldung bei neuem Rekord oder Gold-Abzeichen.
+# Einfügen: Einstellungen → Automationen & Szenen → Automation erstellen → ⋮ → In YAML bearbeiten.
+# Braucht das Skript aus skript-rekorde-pruefen.yaml. notify.mobile_app_dein_handy durch dein Handy ersetzen.
+alias: Diabetes – Push bei Rekord oder Gold-Abzeichen
+description: >-
+  Schickt morgens eine Push-Meldung, wenn es gestern einen neuen Rekord (bester Tag im Zielbereich,
+  wenigstes Insulin, stabilster Tag; montags auch die beste Woche) oder ein Gold-Abzeichen gab.
+  Die Auswertung macht das Skript „Diabetes – Rekorde und Gold-Abzeichen prüfen“.
+mode: single
+triggers:
+  - trigger: time
+    at: "07:30:00"
+    note: >-
+      Morgens: Die Tageswerte von gestern sind dann sicher eingetragen, und die Meldung weckt niemanden.
+actions:
+  - alias: Gestern auswerten
+    action: script.diabetes_abzeichen_pruefen
+    response_variable: ergebnis
+  - alias: Nur wenn es etwas zu melden gibt
+    condition: template
+    value_template: "{{ ergebnis.meldungen | count > 0 }}"
+    note: "Template nötig: Das Ergebnis kommt als Antwort des Skripts, nicht als Entität."
+  - alias: Push ans Handy
+    action: notify.mobile_app_dein_handy
+    data:
+      title: "{{ ergebnis.titel }}"
+      message: "{{ ergebnis.meldungen | join('\n') }}"
+      data:
+        clickAction: /dashboard-diabetes/auswertung
+        channel: Diabetes-Abzeichen
+        notification_icon: mdi:trophy
+        color: "#d4a106"
+        tag: diabetes-abzeichen

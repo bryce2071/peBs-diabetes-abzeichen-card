@@ -1,0 +1,121 @@
+# Wertet einen Tag nach denselben Regeln aus wie die Karte custom:diabetes-abzeichen und gibt zurück,
+# ob es einen neuen Rekord oder ein Gold-Abzeichen gab. Schickt selbst nichts.
+# Einfügen: Einstellungen → Automationen & Szenen → Skripte → Skript erstellen → ⋮ → In YAML bearbeiten,
+# als Skript-ID diabetes_abzeichen_pruefen speichern.
+# Ausprobieren: Entwicklerwerkzeuge → Aktionen → script.diabetes_abzeichen_pruefen mit „Antwort zurückgeben“,
+# optional mit einem Datum.
+alias: Diabetes – Rekorde und Gold-Abzeichen prüfen
+description: >-
+  Wertet einen Tag (leer = gestern) mit den Tageswerten (Statistiken yourloops:*) aus und gibt zurück,
+  ob es einen neuen Rekord oder ein Gold-Abzeichen gab. Rekorde: bester Tag im Zielbereich, wenigstes
+  Insulin, stabilster Tag (Variationskoeffizient, nur bei mindestens 70 % im Zielbereich), sonntags
+  auch die beste Woche; ein Rekord zählt erst nach 7 gültigen Tagen bzw. 3 gültigen Wochen davor.
+  Gold: mindestens 90 % im Zielbereich; Variationskoeffizient höchstens 25 % bei mindestens 70 % im
+  Zielbereich. Gewertet werden nur Tage mit mindestens 70 % Sensordaten.
+icon: mdi:trophy-outline
+mode: parallel
+max: 3
+fields:
+  datum:
+    name: Datum
+    description: Welcher Tag ausgewertet wird; leer = gestern
+    selector:
+      date: {}
+sequence:
+  - alias: Tag festlegen
+    variables:
+      tag: "{{ datum if datum is defined and datum else (now().date() - timedelta(days=1)) | string }}"
+  - alias: Tageswerte holen
+    action: recorder.get_statistics
+    data:
+      statistic_ids:
+        - yourloops:zeit_im_ziel
+        - yourloops:insulin
+        - yourloops:glukose_cv
+        - yourloops:sensornutzung
+      period: day
+      types:
+        - mean
+      start_time: "{{ (now() - timedelta(days=400)).isoformat() }}"
+    response_variable: stats
+    note: Ein Wert pro Tag, eingetragen kurz nach Mitternacht für den Vortag.
+  - alias: Rekorde und Gold-Abzeichen bestimmen
+    variables:
+      ergebnis: |-
+        {%- macro z1(x) -%}{{ ('%.1f' | format(x)).replace('.0', '').replace('.', ',') }}{%- endmacro -%}
+        {%- set s = stats.statistics -%}
+        {%- set z = s.get('yourloops:zeit_im_ziel', []) -%}
+        {%- set i_r = s.get('yourloops:insulin', []) -%}
+        {%- set c_r = s.get('yourloops:glukose_cv', []) -%}
+        {%- set n_r = s.get('yourloops:sensornutzung', []) -%}
+        {%- set ins = dict(zip(i_r | map(attribute='start') | list, i_r | map(attribute='mean') | list)) -%}
+        {%- set cv = dict(zip(c_r | map(attribute='start') | list, c_r | map(attribute='mean') | list)) -%}
+        {%- set sen = dict(zip(n_r | map(attribute='start') | list, n_r | map(attribute='mean') | list)) -%}
+        {%- set ns = namespace(tage=[]) -%}
+        {%- for r in z if r.mean is not none and (sen.get(r.start) or 0) >= 70 -%}
+        {%- set d = (as_local(as_datetime(r.start)) + timedelta(hours=6)).date() | string -%}
+        {%- if d <= tag -%}
+        {%- set ns.tage = ns.tage + [{'d': d, 'tir': r.mean, 'ins': ins.get(r.start), 'cv': cv.get(r.start)}] -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- set treffer = ns.tage | selectattr('d', 'eq', tag) | list -%}
+        {%- set m = namespace(liste=[], rekord=false) -%}
+        {%- if treffer -%}
+        {%- set g = treffer[0] -%}
+        {%- set vorher = ns.tage | selectattr('d', 'lt', tag) | list -%}
+        {%- set tv = vorher | map(attribute='tir') | list -%}
+        {%- if tv | count >= 7 and g.tir > tv | max -%}
+        {%- set m.liste = m.liste + ['Bester Tag seit Beginn: ' ~ z1(g.tir) ~ ' % im Zielbereich (bisher ' ~ z1(tv | max) ~ ' %)'] -%}
+        {%- set m.rekord = true -%}
+        {%- endif -%}
+        {%- set iv = vorher | rejectattr('ins', 'none') | selectattr('ins', 'gt', 10) | map(attribute='ins') | list -%}
+        {%- if g.ins is not none and g.ins > 10 and iv | count >= 7 and g.ins < iv | min -%}
+        {%- set m.liste = m.liste + ['Wenigstes Insulin seit Beginn: ' ~ z1(g.ins) ~ ' IE (bisher ' ~ z1(iv | min) ~ ' IE)'] -%}
+        {%- set m.rekord = true -%}
+        {%- endif -%}
+        {%- set cvv = vorher | selectattr('tir', 'ge', 70) | rejectattr('cv', 'none') | map(attribute='cv') | list -%}
+        {%- if g.cv is not none and g.tir >= 70 and cvv | count >= 7 and g.cv < cvv | min -%}
+        {%- set m.liste = m.liste + ['Stabilster Tag seit Beginn: Variationskoeffizient ' ~ z1(g.cv) ~ ' % (bisher ' ~ z1(cvv | min) ~ ' %)'] -%}
+        {%- set m.rekord = true -%}
+        {%- endif -%}
+        {%- set td = strptime(tag, '%Y-%m-%d') -%}
+        {%- if td.weekday() == 6 -%}
+        {%- set mo = (td - timedelta(days=6)).date() | string -%}
+        {%- set wv = ns.tage | selectattr('d', 'ge', mo) | map(attribute='tir') | list -%}
+        {%- set alt = ns.tage | selectattr('d', 'lt', mo) | list -%}
+        {%- set wk = namespace(liste=[], best=none, n=0) -%}
+        {%- for t in alt -%}
+        {%- set dt = strptime(t.d, '%Y-%m-%d') -%}
+        {%- set k = (dt - timedelta(days=dt.weekday())).date() | string -%}
+        {%- if k not in wk.liste -%}{%- set wk.liste = wk.liste + [k] -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for k in wk.liste -%}
+        {%- set ende = (strptime(k, '%Y-%m-%d') + timedelta(days=6)).date() | string -%}
+        {%- set v = alt | selectattr('d', 'ge', k) | selectattr('d', 'le', ende) | map(attribute='tir') | list -%}
+        {%- if v | count >= 5 -%}
+        {%- set mw = (v | sum) / (v | count) -%}
+        {%- set wk.n = wk.n + 1 -%}
+        {%- if wk.best is none or mw > wk.best -%}{%- set wk.best = mw -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if wv | count >= 5 and wk.n >= 3 and (wv | sum) / (wv | count) > wk.best -%}
+        {%- set m.liste = m.liste + ['Beste Woche seit Beginn: Ø ' ~ z1((wv | sum) / (wv | count)) ~ ' % im Zielbereich (bisher ' ~ z1(wk.best) ~ ' %)'] -%}
+        {%- set m.rekord = true -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if g.tir >= 90 -%}
+        {%- set m.liste = m.liste + ['Gold im Zielbereich: ' ~ z1(g.tir) ~ ' %'] -%}
+        {%- endif -%}
+        {%- if g.cv is not none and g.tir >= 70 and g.cv <= 25 -%}
+        {%- set m.liste = m.liste + ['Gold für Stabilität: Variationskoeffizient ' ~ z1(g.cv) ~ ' %'] -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- set gestern = (now().date() - timedelta(days=1)) | string -%}
+        {%- set wann = 'von gestern' if tag == gestern else 'vom ' ~ strptime(tag, '%Y-%m-%d').strftime('%d.%m.') -%}
+        {%- set titel = (('🏆 Neuer Rekord ' if m.rekord else '🥇 Gold-Abzeichen ') ~ wann) if m.liste else '' -%}
+        {{ {'datum': tag, 'gewertet': treffer | count > 0, 'titel': titel, 'meldungen': m.liste} }}
+    note: >-
+      Template nötig: Die Tageswerte kommen als Liste aus der Statistik; verglichen wird mit allen gültigen
+      Tagen davor.
+  - stop: Auswertung fertig
+    response_variable: ergebnis
