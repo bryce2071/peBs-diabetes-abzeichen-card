@@ -1466,11 +1466,11 @@ class DiabetesTagesprofil extends HTMLElement {
 // ----- Anmelden ---------------------------------------------------------------------------------------------------
 
 const DA_KARTEN = [
-  ["diabetes-abzeichen", DiabetesAbzeichen, "Diabetes: Abzeichen und Rekorde",
+  ["diabetes-abzeichen", DiabetesAbzeichen, "peBs Diabetes: Abzeichen und Rekorde",
     "Abzeichen für heute und gestern, Serien, Rekorde und Sammlung aus den YourLoops-Tageswerten"],
-  ["diabetes-kalender", DiabetesKalender, "Diabetes: Kalender",
+  ["diabetes-kalender", DiabetesKalender, "peBs Diabetes: Kalender",
     "Jeder Tag gefärbt nach Zeit im Zielbereich, Tagesdetails und Schnitt je Wochentag"],
-  ["diabetes-tagesprofil", DiabetesTagesprofil, "Diabetes: Tagesprofil (AGP)",
+  ["diabetes-tagesprofil", DiabetesTagesprofil, "peBs Diabetes: Tagesprofil (AGP)",
     "Median und Streuung der Glukose nach Uhrzeit und Zielbereich je Stunde"],
 ];
 window.customCards = window.customCards || [];

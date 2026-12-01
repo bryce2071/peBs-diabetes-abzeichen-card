@@ -26,7 +26,7 @@ interface. Not a medical device.*
 
 1. **Einstellungen → Marketplace → Über Link hinzufügen** und
    `https://github.com/bryce2071/peBs-diabetes-abzeichen-card` eintragen (Typ *Dashboard*), dann
-   **Diabetes-Auswertung** herunterladen. Die Ressource trägt der Marketplace selbst ein.
+   **peBs Diabetes-Auswertung** herunterladen. Die Ressource trägt der Marketplace selbst ein.
 2. Browser bzw. App einmal neu laden. Danach stehen die drei Karten unter „Diabetes: …“ in der
    Kartenauswahl.
 
