@@ -177,6 +177,10 @@ bearbeiten** einfügen lassen:
 Das Skript nutzt die Aktion `recorder.get_statistics`. Fehlt sie unter **Entwicklerwerkzeuge → Aktionen**,
 ist Home Assistant zu alt dafür.
 
+## Markieren und kopieren
+
+Texte und Zahlen lassen sich markieren – am Handy lange antippen, am Rechner mit der Maus ziehen oder doppelt klicken – und dann wie gewohnt kopieren. Home Assistant sperrt das im Dashboard sonst. Solange etwas markiert ist, aktualisiert sich die Karte nicht, damit die Markierung bleibt; danach holt sie es nach. Ein Tipp auf ein Abzeichen, einen Anteil im Balken oder einen Wochentag zeigt dessen Erklärung als Zettel, im Tagesprofil ein Tipp in die Grafik die Werte der Viertelstunde bzw. Stunde. Der Zettel bleibt stehen, bis du daneben tippst, lässt sich markieren und kopiert mit „Kopieren“ alles. In der kompakten Ansicht springt ein Tipp wie bisher zur Auswertung.
+
 ## Hinweise
 
 - Die Tageswerte lädt die Karte beim Öffnen und danach höchstens alle 10 Minuten neu. Die Werte für heute
