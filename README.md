@@ -82,9 +82,10 @@ in mg/dL. Die Karte nutzt die 5-Minuten-Statistik, die Home Assistant so lange b
 
 ```yaml
 # Haupt-Tab: nur die aktuellen Abzeichen, Antippen öffnet die Auswertung
+# (Dashboard und Tab so, wie sie in der Adresszeile stehen – das Ziel darf in einem anderen Dashboard liegen)
 type: custom:diabetes-abzeichen
 ansicht: kompakt
-navigation_path: /dashboard-diabetes/auswertung
+navigation_path: /dashboard-diabetes-live/auswertung
 ```
 
 ```yaml
@@ -112,7 +113,7 @@ Alle drei Karten lassen sich auch im Bearbeiten-Dialog einstellen.
 | Feld | Bedeutung |
 |---|---|
 | `ansicht` | `voll` (Standard): heute, gestern, letzte Woche, Serien, Rekorde, Sammlung. `kompakt`: nur die aktuellen Abzeichen als Leiste (bis zu 4, der Rest als „+n“) |
-| `navigation_path` | nur bei `kompakt`: Ziel beim Antippen, z. B. `/dashboard-diabetes/auswertung` |
+| `navigation_path` | nur bei `kompakt`: Ziel beim Antippen, z. B. `/dashboard-diabetes-live/auswertung` – Dashboard und Tab wie in der Adresszeile; das Ziel darf in jedem Dashboard liegen, am sichersten im Bearbeiten-Dialog aus der Liste wählen. Gibt es das Dashboard oder den Tab nicht, zeigt die Leiste „Ziel nicht gefunden“ mit dem Grund und, wenn eindeutig, einem Vorschlag (sonst würde Home Assistant still auf die Startseite umleiten). Eine volle Adresse (`https://…`) öffnet sich in einem neuen Fenster |
 
 **Kalender**
 

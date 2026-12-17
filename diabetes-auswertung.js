@@ -7,7 +7,9 @@
  *
  *   type: custom:diabetes-abzeichen      Abzeichen heute (bisher) und gestern, letzte Woche, Serien, Rekorde, Sammlung
  *     ansicht: voll                      kompakt = nur die aktuellen Abzeichen als Leiste (z. B. im Haupt-Tab)
- *     navigation_path: /dashboard-diabetes/auswertung   kompakt: Ziel beim Antippen
+ *     navigation_path: /dashboard-diabetes-live/auswertung   kompakt: Ziel beim Antippen (Dashboard/Tab wie in der
+ *                                        Adresszeile, darf in jedem Dashboard liegen; fehlt es, zeigt die Leiste
+ *                                        „Ziel nicht gefunden“ statt still nichts zu tun)
  *
  *   type: custom:diabetes-kalender       jeder Tag gefärbt nach Zeit im Zielbereich, Antippen zeigt den Tag,
  *     wochen: 13                         darunter der Schnitt je Wochentag
@@ -21,7 +23,7 @@
  *
  * Gezählt werden nur Tage mit mindestens 70 % Sensordaten. Rekorde gibt es erst nach 7 gültigen Tagen.
  */
-const DA_VERSION = "1.2.0";
+const DA_VERSION = "1.3.0";
 const DA_HERKUNFT = "peBs Diabetes-Auswertung";
 
 const DA_TAG = 864e5;
@@ -161,8 +163,114 @@ function daTirFarbe(v) {
 }
 function daNavigiere(pfad) {
   if (!pfad) return;
-  history.pushState(null, "", pfad);
+  let url;
+  try {
+    url = new URL(String(pfad), window.location.href);
+  } catch (e) {
+    return;
+  }
+  // andere Adresse (z. B. https://…) in neuem Fenster; sonst innerhalb von Home Assistant – in jedes Dashboard
+  if (url.origin !== window.location.origin) {
+    window.open(url.href, "_blank", "noopener");
+    return;
+  }
+  history.pushState(null, "", url.pathname + url.search + url.hash);
   window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+}
+
+// ----- Ziel beim Antippen prüfen (kompakte Ansicht) ---------------------------------------------------------------
+// Das Ziel darf in jedem Dashboard liegen. Gibt es das Dashboard oder den Tab nicht, leitet Home Assistant still auf die
+// Startseite um – dann zeigt die Leiste stattdessen „Ziel nicht gefunden“. Die Tabs eines Dashboards liest die Karte
+// höchstens alle 5 Minuten neu (für alle Karten gemeinsam); lässt sich ein Dashboard nicht lesen, gilt das Ziel als gut.
+
+const daTabsCache = new Map(); // Dashboard -> { zeit, tabs: Set | null (nicht prüfbar) | undefined (noch nicht gelesen), laeuft }
+
+function daZielTeile(pfad) {
+  let url;
+  try {
+    url = new URL(String(pfad), window.location.href);
+  } catch (e) {
+    return null;
+  }
+  if (url.origin !== window.location.origin) return null; // andere Adresse – nicht prüfbar
+  const roh = url.pathname.split("/").filter(Boolean);
+  const lesbar = (t) => {
+    try {
+      return decodeURIComponent(t);
+    } catch (e) {
+      return t;
+    }
+  };
+  return { dashboard: lesbar(roh[0] || ""), tab: lesbar(roh[1] || ""), rest: roh.length > 1 ? "/" + roh.slice(1).join("/") : "" };
+}
+
+function daTabsAus(cfg) {
+  if (!cfg || !Array.isArray(cfg.views)) return null; // z. B. automatisch erzeugtes Dashboard: Tabs nicht prüfbar
+  const tabs = new Set();
+  cfg.views.forEach((v, i) => {
+    tabs.add(String(i));
+    if (v && v.path !== undefined && v.path !== null && v.path !== "") tabs.add(String(v.path));
+  });
+  return tabs;
+}
+
+// genau ein ähnlicher Name (einer enthält den anderen) – sonst kein Vorschlag
+function daAehnlich(namen, gesucht) {
+  const g = String(gesucht).toLowerCase();
+  const treffer = namen.filter((n) => {
+    const k = String(n).toLowerCase();
+    return k !== g && Math.min(k.length, g.length) >= 4 && (k.includes(g) || g.includes(k));
+  });
+  return treffer.length === 1 ? treffer[0] : "";
+}
+
+/** { ok: true } | { ok: false, grund, vorschlag } | { ok: null } (wird noch geprüft); warten: Promise, solange gelesen wird */
+function daZielPruefen(hass, pfad) {
+  const z = pfad && hass && hass.panels ? daZielTeile(pfad) : null;
+  if (!z || !z.dashboard) return { ok: true }; // ohne Ziel, Startseite oder andere Adresse
+  const panels = hass.panels;
+  if (!panels[z.dashboard]) {
+    const dashboards = Object.keys(panels).filter((p) => panels[p] && panels[p].component_name === "lovelace");
+    const vorschlag = daAehnlich(dashboards, z.dashboard);
+    return {
+      ok: false,
+      grund: `Das Dashboard „/${z.dashboard}“ gibt es nicht` +
+        (hass.user && hass.user.is_admin === false ? " oder es ist für dich nicht freigegeben." : "."),
+      vorschlag: vorschlag ? "/" + vorschlag + z.rest : "",
+    };
+  }
+  if (panels[z.dashboard].component_name !== "lovelace" || !z.tab) return { ok: true };
+  let e = daTabsCache.get(z.dashboard);
+  if (!e || (!e.laeuft && Date.now() - e.zeit > 5 * DA_MIN)) {
+    const alt = e;
+    const neu = { zeit: alt ? alt.zeit : 0, tabs: alt ? alt.tabs : undefined, laeuft: null };
+    neu.laeuft = Promise.resolve()
+      .then(() => hass.callWS({ type: "lovelace/config", url_path: z.dashboard === "lovelace" ? null : z.dashboard }))
+      .then(daTabsAus, () => null)
+      .then((tabs) => {
+        neu.tabs = tabs;
+        neu.zeit = Date.now();
+        neu.laeuft = null;
+      });
+    daTabsCache.set(z.dashboard, neu);
+    e = neu;
+  }
+  const warten = e.laeuft || undefined;
+  if (e.tabs === undefined) return { ok: null, warten };
+  if (!e.tabs || e.tabs.has(z.tab)) return { ok: true, warten };
+  const vorschlag = daAehnlich([...e.tabs].filter((t) => !/^\d+$/.test(t)), z.tab);
+  return {
+    ok: false,
+    grund: `Im Dashboard „/${z.dashboard}“ gibt es keinen Tab „${z.tab}“.`,
+    vorschlag: vorschlag ? `/${z.dashboard}/${vorschlag}` : "",
+    warten,
+  };
+}
+
+function daZielHinweis(pfad, ziel) {
+  return `<div class="ziel"><ha-icon icon="mdi:alert-circle-outline"></ha-icon><span><b>Ziel „${daEsc(pfad)}“ nicht ` +
+    `gefunden.</b> ${daEsc(ziel.grund)}${ziel.vorschlag ? ` Meintest du „${daEsc(ziel.vorschlag)}“?` : ""} Im ` +
+    `Karten-Editor unter „Beim Antippen öffnen“ das Ziel aus der Liste wählen.</span></div>`;
 }
 
 // ----- Daten laden ------------------------------------------------------------------------------------------------
@@ -519,6 +627,11 @@ ha-card.klick { cursor: pointer; }
 .mehr { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: .8em; white-space: nowrap;
   color: var(--primary-color); }
 .mehr ha-icon { --mdc-icon-size: 16px; display: flex; }
+.mehr.aus { color: var(--secondary-text-color); }
+.ziel { flex-basis: 100%; display: flex; align-items: flex-start; gap: 6px; font-size: .8em; line-height: 1.35;
+  color: var(--secondary-text-color); }
+.ziel ha-icon { --mdc-icon-size: 16px; display: flex; flex: none; margin-top: 1px; color: var(--warning-color, #ffa600); }
+.ziel b { color: var(--primary-text-color); font-weight: 600; }
 /* Serien und Rekorde */
 .liste { display: flex; flex-direction: column; gap: 9px; }
 .zeile { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; }
@@ -1743,9 +1856,16 @@ class DiabetesAbzeichen extends DaBasis {
   constructor() {
     super();
     this.shadowRoot.addEventListener("click", (ev) => {
-      if (this._cfg && this._cfg.ansicht === "kompakt" && this._cfg.navigation_path && !ev.target.closest("summary")) {
-        daNavigiere(this._cfg.navigation_path);
+      const c = this._cfg;
+      if (!c || c.ansicht !== "kompakt" || !c.navigation_path || ev.target.closest("summary")) return;
+      if (daZielPruefen(this._hass, c.navigation_path).ok === false) {
+        // Ziel fehlt – der Hinweis steht in der Leiste; frisch prüfen, falls der Tab inzwischen angelegt ist
+        const z = daZielTeile(c.navigation_path);
+        if (z) daTabsCache.delete(z.dashboard);
+        this._zeichnen();
+        return;
       }
+      daNavigiere(c.navigation_path);
     });
   }
 
@@ -1771,6 +1891,8 @@ class DiabetesAbzeichen extends DaBasis {
       ],
       computeLabel: (s) => ({ ansicht: "Ansicht", navigation_path: "Beim Antippen öffnen (nur kompakt)",
         statistik_praefix: "Statistik-Präfix der Tageswerte", sensor_praefix: "Präfix der Sensoren für heute" })[s.name],
+      computeHelper: (s) => (s.name === "navigation_path" ? "Darf in jedem Dashboard liegen – am besten aus der Liste " +
+        "wählen. Gibt es das Dashboard oder den Tab nicht, zeigt die Leiste „Ziel nicht gefunden“." : undefined),
     };
   }
 
@@ -1822,8 +1944,22 @@ class DiabetesAbzeichen extends DaBasis {
       }
     }
     const nav = this._cfg.navigation_path;
-    teile.push(`<span class="mehr">${an.summe} Abzeichen${nav ? `<ha-icon icon="mdi:chevron-right"></ha-icon>` : ""}</span>`);
-    this._karte(`<div class="kz">${teile.join("")}</div>`, "kompakt" + (nav ? " klick" : ""));
+    const ziel = nav ? this._zielPruefen() : null;
+    const fehlt = !!ziel && ziel.ok === false;
+    const pfeil = nav && !fehlt ? `<ha-icon icon="mdi:chevron-right"></ha-icon>` : "";
+    teile.push(`<span class="mehr${fehlt ? " aus" : ""}">${an.summe} Abzeichen${pfeil}</span>`);
+    if (fehlt) teile.push(daZielHinweis(nav, ziel));
+    this._karte(`<div class="kz">${teile.join("")}</div>`, "kompakt" + (nav && !fehlt ? " klick" : ""));
+  }
+
+  // Ziel prüfen; kommt das Ergebnis erst später (Tabs werden gelesen), danach neu zeichnen
+  _zielPruefen() {
+    const r = daZielPruefen(this._hass, this._cfg.navigation_path);
+    if (r.warten && r.warten !== this._zielWarten) {
+      this._zielWarten = r.warten;
+      r.warten.then(() => this._zeichnen());
+    }
+    return r;
   }
 
   _gruppe(titel, unter, inhalt, wg = "") {
@@ -1876,6 +2012,11 @@ class DiabetesAbzeichen extends DaBasis {
       `einen Rekordkurs ab 12 Stunden.</p><p>Texte und Zahlen lassen sich markieren und kopieren (lange antippen bzw. mit der Maus ` +
       `ziehen); ein Tipp auf ein Abzeichen oder einen Balken zeigt dessen Erklärung als Zettel mit „Kopieren“.</p>` +
       `<p>Unter Heute, dem letzten Tag, der letzten Woche, den Serien und den Rekorden stehen ${DA_WG_ERKL}</p></details>`);
+    html.push(`<details><summary>Kompakte Leiste (z. B. auf dem Haupt-Tab)</summary><p>Mit der Ansicht „Kompakt“ zeigt ` +
+      `die Karte nur die aktuellen Abzeichen als Leiste. Antippen springt zum Ziel unter „Beim Antippen öffnen“ – das darf ` +
+      `in jedem Dashboard liegen. Gibt es das Dashboard oder den Tab nicht, würde Home Assistant still auf die Startseite ` +
+      `umleiten; die Leiste zeigt dann stattdessen „Ziel nicht gefunden“ mit dem Grund und, wenn es eindeutig ist, einem ` +
+      `Vorschlag. Am sichersten wählst du das Ziel im Karten-Editor aus der Liste.</p></details>`);
     this._karte(html.join(""));
   }
 
