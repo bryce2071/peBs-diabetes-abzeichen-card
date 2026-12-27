@@ -22,9 +22,9 @@
 
 ## Einsatz in Home Assistant (geprüft 27.12.2026)
 
-- Home-Dashboard (`url_path` `lovelace`), Tab „Home“: im Aufklapp-Bereich „Pits Diabetesdaten…“ (`custom:aufklapp-bereich`,
+- Home-Dashboard (`url_path` `lovelace`), Tab „Home“: im Aufklapp-Bereich mit seinen Diabetesdaten (`custom:aufklapp-bereich`,
   Liste `karten`) die kompakte Leiste mit `navigation_path: /dashboard-diabetes-live/auswertung`.
-- Dashboard „Gesundheit“ (`url_path` `dashboard-diabetes-live`, früher „Pits Diabetes“): Tab „Erfolge“ (Pfad `auswertung`)
+- Dashboard „Gesundheit“ (`url_path` `dashboard-diabetes-live`): Tab „Erfolge“ (Pfad `auswertung`)
   mit der vollen Ansicht, im Tab „Diabetes-Daten“ eine kompakte Leiste mit demselben Ziel.
 - Der Dashboard-Pfad ist `dashboard-diabetes-live`, nicht `dashboard-diabetes` – das alte Beispiel im README war falsch und
   stand bis 17.12.2026 auf dem Home-Tab (Antippen führte ins Leere).
