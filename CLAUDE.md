@@ -1,5 +1,34 @@
 # Hinweise für Claude
 
+## Funktionen und Aufbau
+
+- Alles steht in einer Datei, `diabetes-auswertung.js` (Anzeigename „peBs Diabetes-Auswertung“). Der Kopf der Datei ist die
+  Kurzreferenz der Optionen, ausführlich im README. Drei Karten:
+  - `custom:diabetes-abzeichen` (`DiabetesAbzeichen`): Abzeichen heute (bisher) und gestern, letzte Woche, Serien, Rekorde,
+    Sammlung. `ansicht: voll` oder `kompakt` (nur die aktuellen Abzeichen als Leiste, Antippen springt zu
+    `navigation_path`, siehe „Kompakte Leiste“).
+  - `custom:diabetes-kalender` (`DiabetesKalender`): jeder Tag gefärbt nach Zeit im Zielbereich, darunter der Schnitt je
+    Wochentag.
+  - `custom:diabetes-tagesprofil` (`DiabetesTagesprofil`): Tagesprofil (AGP) aus der 5-Minuten-Statistik eines
+    Glukosesensors.
+- Daten: Tageswerte aus den Langzeitstatistiken `yourloops:*` (`daLadeTage`, ein Abruf, für alle Karten zwischengespeichert),
+  heute aus `sensor.yourloops_*_heute` (`daLive`). Abzeichen und Kalender erben von `DaBasis` (Laden, Zeichnen, Takt).
+- Gemeinsame Bausteine wie in allen peBs-Karten: `PebsPosition`, `PebsMarkieren`, `PebsWeitergeben` (unten beschrieben).
+- Neue Funktionen zugeklappt in der Karte erklären (Wunsch des Nutzers): in der vollen Ansicht als `<details>` am Ende von
+  `_voll` („So gibt es die Abzeichen“, „Kompakte Leiste …“), im Editor über `computeHelper`.
+- Test: `node tests/ziel-test.js` (Node, ohne Browser und Home Assistant; Attrappen für `window`, `history`, `hass`,
+  Shadow-DOM) – prüft Zielprüfung, Anzeige und Antippen der kompakten Leiste und zeichnet die volle Ansicht mit
+  erfundenen Tageswerten. Mit `TEST_AUSGABE=<ordner>` entstehen die Leisten als HTML für eine Sichtprüfung.
+
+## Einsatz in Home Assistant (Stand 17.12.2026)
+
+- Home-Dashboard (`url_path` `lovelace`), Tab „Home“: im Aufklapp-Bereich „Pits Diabetesdaten…“ (`custom:aufklapp-bereich`,
+  Liste `karten`) die kompakte Leiste mit `navigation_path: /dashboard-diabetes-live/auswertung`.
+- Dashboard „Gesundheit“ (`url_path` `dashboard-diabetes-live`, früher „Pits Diabetes“): Tab `auswertung` mit der vollen
+  Ansicht, im Tab „Diabetes-Daten“ eine kompakte Leiste mit demselben Ziel.
+- Der Dashboard-Pfad ist `dashboard-diabetes-live`, nicht `dashboard-diabetes` – das alte Beispiel im README war falsch und
+  stand bis 17.12.2026 auf dem Home-Tab (Antippen führte ins Leere).
+
 ## Versionsnummern und Releases
 
 - Jede Änderung an `diabetes-auswertung.js` bekommt eine neue Versionsnummer `x.y.z`: Fehlerbehebung → z, neue Funktion → y, große Umstellung → x.
@@ -8,6 +37,30 @@
 - Nach dem Push auf `main` legt die Action „Release“ (`.github/workflows/release.yml`) Tag und GitHub-Release mit dieser Nummer an (ohne „v“, z. B. `1.4.0`). Die Commit-Texte seit dem letzten Release werden zu den Release-Notes, die Home Assistant im Update-Dialog zeigt – deshalb als Betreff „x.y.z: Was ist neu“ und darunter kurz auf Deutsch, was sich ändert.
 - Ohne neue Nummer gibt es kein Release, und der Marketplace in Home Assistant bietet kein Update an; die Action schlägt dann fehl. Tags und Releases nicht von Hand anlegen oder verschieben.
 - In Home Assistant installieren: warten, bis GitHub das Release in der Liste zeigt (`gh api repos/bryce2071/peBs-diabetes-abzeichen-card/releases --jq '.[0].tag_name'` ergibt `x.y.z`; das dauert manchmal einige Minuten, vorher sieht es der Marketplace nicht), dann im Marketplace `update_information` und `download` für dieses Repo, danach die App bzw. den Browser neu laden.
+
+## Kompakte Leiste: Ziel beim Antippen (ab 1.3.0)
+
+- Anlass (17.12.2026): Auf dem Home-Tab passierte beim Antippen von „… Abzeichen ›“ nichts, im Dashboard selbst ging es.
+  Kein Programmfehler – das Ziel war falsch (`/dashboard-diabetes/…` statt `/dashboard-diabetes-live/…`), und eine
+  unbekannte Adresse leitet Home Assistant still auf das Start-Dashboard um. Ziel korrigiert; seit 1.3.0 zeigt die Leiste
+  so etwas sichtbar an. Wunsch des Nutzers: Das Ziel muss nicht im selben Dashboard liegen.
+- Springen: `daNavigiere(pfad)` – innerhalb von Home Assistant per `history.pushState` + `location-changed`, damit in jedes
+  Dashboard; relative Pfade gelten relativ zur aktuellen Adresse, eine fremde volle Adresse (`https://…`) öffnet ein
+  neues Fenster.
+- Prüfen: `daZielPruefen(hass, pfad)` → `{ ok: true | false | null, grund, vorschlag, warten }`
+  - Dashboard nicht in `hass.panels` → fehlt (für Nicht-Admins mit „oder es ist für dich nicht freigegeben“).
+  - Lovelace-Dashboard und der Pfad nennt einen Tab → Tabs per `lovelace/config` lesen (Standard-Dashboard `lovelace`
+    mit `url_path: null`), Tab per `path` oder Nummer. Ergebnis in `daTabsCache`, für alle Karten gemeinsam, höchstens
+    alle 5 Minuten neu. Nicht lesbar oder Strategie-Dashboard → gilt als gut (lieber keine als eine falsche Warnung).
+  - Andere Seiten (`/config/…`, `/history` …), die Startseite und fremde Adressen werden nicht geprüft.
+  - `vorschlag` nur, wenn genau ein Dashboard bzw. Tab den gesuchten Namen enthält oder umgekehrt (`daAehnlich`,
+    mindestens 4 Zeichen) – z. B. `/dashboard-diabetes/auswertung` → „Meintest du /dashboard-diabetes-live/auswertung?“.
+- Anzeigen: `_kompakt` → `_zielPruefen()` (zeichnet neu, sobald die Tabs gelesen sind; solange gilt das Ziel als gut),
+  `daZielHinweis`, CSS `.ziel` und `.mehr.aus`. Fehlt das Ziel: „… Abzeichen“ grau ohne Pfeil, keine Klasse `klick`,
+  darunter „Ziel „…“ nicht gefunden.“ mit Grund, Vorschlag und „Im Karten-Editor unter „Beim Antippen öffnen“ das Ziel
+  aus der Liste wählen.“ Antippen springt dann nicht, sondern löscht den Zwischenspeicher des Dashboards und prüft neu.
+- Erklärt im Editor (`computeHelper` bei `navigation_path`), zugeklappt in der vollen Ansicht („Kompakte Leiste (z. B. auf
+  dem Haupt-Tab)“) und im README (Beispiel und Tabelle „Optionen“). Bei Änderungen `tests/ziel-test.js` laufen lassen.
 
 ## Position halten (gemeinsamer Baustein)
 
