@@ -14,8 +14,8 @@
 - Daten: Tageswerte aus den Langzeitstatistiken `yourloops:*` (`daLadeTage`, ein Abruf, für alle Karten zwischengespeichert),
   heute aus `sensor.yourloops_*_heute` (`daLive`). Abzeichen und Kalender erben von `DaBasis` (Laden, Zeichnen, Takt).
 - Gemeinsame Bausteine wie in allen peBs-Karten: `PebsPosition`, `PebsMarkieren`, `PebsWeitergeben` (unten beschrieben).
-- Neue Funktionen zugeklappt in der Karte erklären (Wunsch des Nutzers): in der vollen Ansicht als `<details>` am Ende von
-  `_voll` („So gibt es die Abzeichen“, „Kompakte Leiste …“), im Editor über `computeHelper`.
+- Neue Funktionen zugeklappt in der Karte erklären (Wunsch des Nutzers): seit 1.7.0 hinter dem kleinen Fragezeichen am Kopf der Karte
+  (`daHilfeK`, siehe „Kleines Fragezeichen am Kopf“), im Editor über `computeHelper`.
 - Test: `node tests/ziel-test.js` (Node, ohne Browser und Home Assistant; Attrappen für `window`, `history`, `hass`,
   Shadow-DOM) – prüft Zielprüfung, Anzeige und Antippen der kompakten Leiste und zeichnet die volle Ansicht mit
   erfundenen Tageswerten. Mit `TEST_AUSGABE=<ordner>` entstehen die Leisten als HTML für eine Sichtprüfung.
@@ -126,3 +126,16 @@ Das Repo ist öffentlich. Seit 6.12.2026 gilt (so für alle peBs-Repos festgeleg
   README stehen lassen.
 - Tests, Beispiele und Kommentare nur mit erfundenen Namen und Orten (z. B. „Musterstadt“): keine echten Namen,
   Adressen, Koordinaten, Kennzeichen, Vertrags- oder Versichertennummern, Zugangsdaten oder Messwerte.
+
+## Kleines Fragezeichen am Kopf (ab 1.7.0)
+
+- Regel des Nutzers für alle peBs-Karten (30./31.12.2026): Erklärungen nicht als Zeile in der Karte, sondern hinter einem
+  Fragezeichen. Die drei Karten stehen zusammen in einem Tab und haben keine eigenen Einstellungen – deshalb keine Zeile
+  über der Karte (`PebsLeiste`), sondern je Karte ein kleines grünes Fragezeichen rechts in der Kopfzeile (`.kopf`).
+- `daHilfeK(karte, key, titel, html)` → `{ knopf, text }` (Modul-Funktion vor „Karte: Abzeichen“; Stil `.hk-knopf`,
+  `.hk-text`, `.hk-zu` in `DA_CSS`, wie `_hilfeK` in den anderen peBs-Karten): auf und zu ohne Neuzeichnen, offen bleibt
+  über `karte._hkOffen`. Schlüssel `abzeichen` (enthält auch „Kompakte Leiste“), `kalender`, `profil`.
+- Es gibt kein `<details>` mehr in der Datei, deshalb kein `PebsKlappen`. Die kompakte Leiste hat kein Fragezeichen.
+- Neue Erklärungen in den Text des jeweiligen `daHilfeK`-Aufrufs schreiben.
+- Geprüft am 1.1.2027: `node tests/ziel-test.js` und Test-Browser (echtes Chrome, erfundene Tageswerte, 420 px) für
+  Abzeichen und Kalender. Nicht geprüft: Tagesprofil im Bild, echtes Home Assistant.

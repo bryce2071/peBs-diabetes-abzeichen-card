@@ -23,7 +23,7 @@
  *
  * Gezählt werden nur Tage mit mindestens 70 % Sensordaten. Rekorde gibt es erst nach 7 gültigen Tagen.
  */
-const DA_VERSION = "1.6.1";
+const DA_VERSION = "1.7.0";
 const DA_HERKUNFT = "peBs Diabetes-Auswertung";
 
 const DA_TAG = 864e5;
@@ -655,6 +655,20 @@ ha-card.klick { cursor: pointer; }
 .sk .st i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 2px; }
 .sk small { font-size: .68em; color: var(--secondary-text-color); line-height: 1.2; }
 .sk.frisch { box-shadow: inset 0 0 0 2px var(--f); }
+/* Kleines Fragezeichen am Abschnitt (gleich in allen peBs-Karten mit Abschnitts-Erklärungen) */
+.hk-knopf { flex: none; align-self: center; width: 40px; height: 40px; margin: -9px -8px -9px auto; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--success-color, #43a047); cursor: pointer; display: inline-grid; place-items: center; font: inherit; vertical-align: middle; }
+.hk-knopf ha-icon, h2 .hk-knopf ha-icon, h3 .hk-knopf ha-icon, h4 .hk-knopf ha-icon { --mdc-icon-size: 22px; color: var(--success-color, #43a047); }
+.hk-knopf:hover, .hk-knopf:focus-visible { background: color-mix(in srgb, var(--success-color, #43a047) 18%, transparent); outline: none; }
+.hk-kopf { display: flex; align-items: center; gap: 6px; }
+.hk-text { margin: 6px 0 8px; border: 2px solid var(--success-color, #43a047); border-radius: 10px; overflow: hidden; background: color-mix(in srgb, var(--success-color, #43a047) 9%, var(--card-background-color, #fff)); font-weight: 400; text-align: left; }
+.hk-text[hidden] { display: none; }
+.hk-inhalt { padding: 8px 12px; font-size: 13px; line-height: 1.45; color: var(--primary-text-color); }
+.hk-inhalt ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; } .hk-inhalt p { margin: 6px 0 0; } .hk-inhalt b { font-weight: 600; }
+.hk-zu { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 26px; margin: 0; padding: 2px 12px; border: 0; border-radius: 0; background: var(--success-color, #43a047); color: #fff; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; --mdc-icon-size: 16px; }
+.hk-zu ha-icon { color: #fff; --mdc-icon-size: 16px; }
+.kopf > span { margin-left: auto; }
+.kopf > .hk-knopf { margin: -9px -6px -9px 0; align-self: center; }
+.hk-text p { margin: 8px 2px 0; line-height: 1.4; } .hk-text ul { margin: 0; padding-left: 18px; line-height: 1.4; } .hk-text li { margin-bottom: 5px; }
 details { margin-top: 14px; font-size: .84em; }
 summary { cursor: pointer; color: var(--primary-color); margin: 0 2px; }
 details ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.4; }
@@ -2664,6 +2678,38 @@ function daWg(karte, id, titel, bereich, text = "") {
 // Erklärung der Leiste (zugeklappt) für Karten ohne eigene Erklärung
 const DA_WG_ERKL = "<b>Kopieren</b>, <b>Teilen</b>, <b>Als Aufgabe</b> und <b>Claude fragen</b>: Teilen schickt den Text an eine App (in der Android-App von Home Assistant „Teilen mit …“, dort „Nur einmal“ wählen), Als Aufgabe öffnet das Formular von peBs Familienaufgaben vorausgefüllt (Tag #Gesundheit), Claude fragen schickt die Frage samt Text an den peBs Assistenten – die Antwort steht darunter. Die Werte verlassen Home Assistant nur, wenn du teilst oder fragst; Claude gibt keine Therapie-Empfehlung. Unter der letzten Antwort von Claude steht <b>Antworten</b> (neu in 1.5): Das Feld öffnet sich genau dort, und Claude sieht beim Antworten seine Antwort davor. Im Textfeld zum Fragen bzw. Antworten steht oben rechts ein <b>✕</b> (neu in 1.6), sobald etwas drinsteht und du darin schreibst: Ein Tipp darauf leert das Feld, Strg+Z holt den Text gleich danach zurück.";
 
+// Kleines Fragezeichen am Kopf der Karte (ab 1.7.0, Regel für alle peBs-Karten): Die Erklärung steht nicht mehr als Zeile
+// „So funktioniert's“ unten in der Karte, sondern hinter einem kleinen grünen Fragezeichen rechts in der Kopfzeile. Tippen
+// öffnet sie grün umrandet direkt darunter, ein zweiter Tipp oder „Zuklappen“ schließt sie – ohne Neuzeichnen; offen bleibt
+// sie auch nach dem Neuzeichnen (karte._hkOffen). Rückgabe { knopf, text }.
+function daHilfeK(karte, key, titel, html) {
+  if (!karte._hkOffen) {
+    karte._hkOffen = new Set();
+    const wurzel = karte.shadowRoot;
+    if (wurzel && typeof wurzel.addEventListener === "function") wurzel.addEventListener("click", (ev) => {
+      const b = ev.target && ev.target.closest ? ev.target.closest("[data-hk]") : null;
+      if (!b) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const k = b.dataset.hk, auf = !karte._hkOffen.has(k);
+      if (auf) karte._hkOffen.add(k); else karte._hkOffen.delete(k);
+      wurzel.querySelectorAll(".hk-knopf").forEach((x) => {
+        if (x.dataset.hk !== k) return;
+        x.classList.toggle("an", auf);
+        x.setAttribute("aria-expanded", String(auf));
+        const i = x.querySelector("ha-icon");
+        if (i) i.setAttribute("icon", auf ? "mdi:help-circle" : "mdi:help-circle-outline");
+      });
+      wurzel.querySelectorAll(".hk-text").forEach((x) => { if (x.dataset.hkText === k) x.hidden = !auf; });
+    }, true);
+  }
+  const auf = karte._hkOffen.has(key);
+  const knopf = `<button type="button" class="hk-knopf${auf ? " an" : ""}" data-hk="${key}" aria-expanded="${auf}" aria-label="Erklärung: ${titel}" title="Erklärung: ${titel}"><ha-icon icon="${auf ? "mdi:help-circle" : "mdi:help-circle-outline"}"></ha-icon></button>`;
+  const text = `<div class="hk-text" data-hk-text="${key}"${auf ? "" : " hidden"}><div class="hk-inhalt">${html}</div><button type="button" class="hk-zu" data-hk="${key}"><ha-icon icon="mdi:chevron-up"></ha-icon>Zuklappen</button></div>`;
+  return { knopf, text };
+}
+const DA_HK_ERKL = "<p><b>Kleines Fragezeichen (neu in 1.7):</b> Diese Erklärung steht hinter dem kleinen grünen Fragezeichen rechts in der Kopfzeile der Karte – Tippen öffnet sie, ein zweiter Tipp oder „Zuklappen“ schließt sie.</p>";
+
 // ----- Karte: Abzeichen -------------------------------------------------------------------------------------------
 
 class DiabetesAbzeichen extends DaBasis {
@@ -2782,8 +2828,8 @@ class DiabetesAbzeichen extends DaBasis {
 
   _voll(an) {
     const html = [];
-    html.push(`<div class="kopf"><b>Abzeichen</b><span>${an.summe} verdient${an.ersterKey ?
-      " seit " + daKurz(an.ersterKey) + an.ersterKey.slice(0, 4) : ""}</span></div>`);
+    const kopfStelle = html.length;
+    html.push("");
 
     // Heute
     const h = an.heuteAn;
@@ -2819,19 +2865,21 @@ class DiabetesAbzeichen extends DaBasis {
     html.push(this._gruppe("Serien", "", `<div class="liste">${this._serien(an)}</div>`, daWg(this, `abz:serien:${an.letzterKey || ""}`, "Serien", ".gruppe")));
     html.push(this._gruppe("Rekorde", "", `<div class="liste">${this._rekorde(an)}</div>`, daWg(this, `abz:rekorde:${an.letzterKey || ""}`, "Rekorde", ".gruppe")));
     html.push(this._gruppe("Sammlung", "so oft verdient", `<div class="samm">${this._sammlung(an)}</div>`));
-    html.push(`<details><summary>So gibt es die Abzeichen</summary><ul>` +
+    const hk = daHilfeK(this, "abzeichen", "So gibt es die Abzeichen", `<ul>` +
       DA_REIHE.map((id) => `<li><b>${daEsc(DA_ABZ[id].name)}:</b> ${daEsc(DA_ABZ[id].regel)}</li>`).join("") +
       `</ul><p>Gewertet werden nur Tage mit mindestens 70 % Sensordaten. Rekorde gibt es erst, wenn mindestens 7 gültige ` +
       `Tage davor liegen. Abzeichen für heute sind vorläufig (gestrichelt) und gibt es ab 6 Stunden Sensordaten, ` +
       `einen Rekordkurs ab 12 Stunden.</p><p>Texte und Zahlen lassen sich markieren und kopieren (lange antippen bzw. mit der Maus ` +
       `ziehen); ein Tipp auf ein Abzeichen oder einen Balken zeigt dessen Erklärung als Zettel mit „Kopieren“.</p>` +
       `<p><b>Ansicht bleibt stehen (neu in 1.4):</b> Was du antippst, bleibt an seiner Stelle auf dem Bildschirm – auch wenn die Karte neu zeichnet oder kurz lädt. Verschwindet es (etwa weil es erledigt ist), rückt das Nächste an seinen Platz. Aufgeklapptes rollt nur so weit ins Bild, dass sein Anfang zu sehen ist – nie mehr von selbst ganz nach oben. Sobald du selbst rollst, hält die Karte nichts mehr fest.</p>` +
-      `<p>Unter Heute, dem letzten Tag, der letzten Woche, den Serien und den Rekorden stehen ${DA_WG_ERKL}</p></details>`);
-    html.push(`<details><summary>Kompakte Leiste (z. B. auf dem Haupt-Tab)</summary><p>Mit der Ansicht „Kompakt“ zeigt ` +
+      `<p>Unter Heute, dem letzten Tag, der letzten Woche, den Serien und den Rekorden stehen ${DA_WG_ERKL}</p>` +
+      `<p><b>Kompakte Leiste (z. B. auf dem Haupt-Tab):</b> Mit der Ansicht „Kompakt“ zeigt ` +
       `die Karte nur die aktuellen Abzeichen als Leiste. Antippen springt zum Ziel unter „Beim Antippen öffnen“ – das darf ` +
       `in jedem Dashboard liegen. Gibt es das Dashboard oder den Tab nicht, würde Home Assistant still auf die Startseite ` +
       `umleiten; die Leiste zeigt dann stattdessen „Ziel nicht gefunden“ mit dem Grund und, wenn es eindeutig ist, einem ` +
-      `Vorschlag. Am sichersten wählst du das Ziel im Karten-Editor aus der Liste.</p></details>`);
+      `Vorschlag. Am sichersten wählst du das Ziel im Karten-Editor aus der Liste.</p>` + DA_HK_ERKL);
+    html[kopfStelle] = `<div class="kopf"><b>Abzeichen</b><span>${an.summe} verdient${an.ersterKey ?
+      " seit " + daKurz(an.ersterKey) + an.ersterKey.slice(0, 4) : ""}</span>${hk.knopf}</div>${hk.text}`;
     this._karte(html.join(""));
   }
 
@@ -3042,9 +3090,9 @@ class DiabetesKalender extends DaBasis {
       ["≥ 90 %", "#1b5e20"]].map(([t, f]) => `<span><i style="background:${f}"></i>${t}</span>`).join("") +
       `<span>★ alle Ziele</span><span>◆ Rekord</span></div>`;
 
-    const html = [`<div class="kopf"><b>Zeit im Zielbereich je Tag</b><span>${daSpanne(startMo, daPlus(endeMo, 6))}</span></div>`,
-      k, leg, this._tag(tagDaten(this._wahl), this._wahl, heute), this._wochentage(an),
-      `<details><summary>So funktioniert's</summary><p>Ein Tag im Kalender antippen zeigt seine Werte. Darunter und unter „Wochentage“ stehen ${DA_WG_ERKL}</p><p><b>Ansicht bleibt stehen (neu in 1.4):</b> Was du antippst, bleibt an seiner Stelle auf dem Bildschirm – auch wenn die Karte neu zeichnet oder kurz lädt. Verschwindet es (etwa weil es erledigt ist), rückt das Nächste an seinen Platz. Aufgeklapptes rollt nur so weit ins Bild, dass sein Anfang zu sehen ist – nie mehr von selbst ganz nach oben. Sobald du selbst rollst, hält die Karte nichts mehr fest.</p></details>`];
+    const hk = daHilfeK(this, "kalender", "So funktioniert der Kalender", `<p>Ein Tag im Kalender antippen zeigt seine Werte. Darunter und unter „Wochentage“ stehen ${DA_WG_ERKL}</p><p><b>Ansicht bleibt stehen (neu in 1.4):</b> Was du antippst, bleibt an seiner Stelle auf dem Bildschirm – auch wenn die Karte neu zeichnet oder kurz lädt. Verschwindet es (etwa weil es erledigt ist), rückt das Nächste an seinen Platz. Aufgeklapptes rollt nur so weit ins Bild, dass sein Anfang zu sehen ist – nie mehr von selbst ganz nach oben. Sobald du selbst rollst, hält die Karte nichts mehr fest.</p>` + DA_HK_ERKL);
+    const html = [`<div class="kopf"><b>Zeit im Zielbereich je Tag</b><span>${daSpanne(startMo, daPlus(endeMo, 6))}</span>${hk.knopf}</div>${hk.text}`,
+      k, leg, this._tag(tagDaten(this._wahl), this._wahl, heute), this._wochentage(an)];
     this._karte(html.join(""));
   }
 
@@ -3282,8 +3330,9 @@ class DiabetesTagesprofil extends HTMLElement {
     const c = this._cfg;
     const st = this._hass && this._hass.states[c.entity];
     const name = (st && st.attributes && st.attributes.friendly_name) || c.entity;
+    const hk = daHilfeK(this, "profil", "So funktioniert das Tagesprofil", `<p>Unter den Hinweisen stehen ${DA_WG_ERKL}</p><p><b>Ansicht bleibt stehen (neu in 1.4):</b> Was du antippst, bleibt an seiner Stelle auf dem Bildschirm – auch wenn die Karte neu zeichnet oder kurz lädt. Verschwindet es (etwa weil es erledigt ist), rückt das Nächste an seinen Platz. Aufgeklapptes rollt nur so weit ins Bild, dass sein Anfang zu sehen ist – nie mehr von selbst ganz nach oben. Sobald du selbst rollst, hält die Karte nichts mehr fest.</p>` + DA_HK_ERKL);
     const kopf = `<div class="kopf"><b>${daEsc(c.titel || "Tagesprofil der letzten " + c.tage + (c.tage === 1 ? " 24 Stunden" : " Tage"))}</b>` +
-      `<span>${daEsc(name)}</span></div>`;
+      `<span>${daEsc(name)}</span>${hk.knopf}</div>${hk.text}`;
     let inhalt;
     const p = this._profil;
     if (this._fehler) inhalt = `<div class="leer fehler">${daEsc(this._fehler)}</div>`;
@@ -3341,8 +3390,7 @@ class DiabetesTagesprofil extends HTMLElement {
       daWg(this, `profil:${c.entity}:${c.tage}`, `Tagesprofil der letzten ${c.tage} Tage`, "", PebsWeitergeben.text(
         `Zielbereich ${daFmt(pr(2), 0)} %, unter 70: ${daFmt(pr(0) + pr(1), 1, 0)} %, über 180: ${daFmt(pr(3) + pr(4), 0)} %`,
         `Ø ${daFmt(p.mittel, 0)} mg/dL, CV ${daFmt(p.cv, 1, 0)} %, Daten ${daFmt(abdeckung, 0)} %`,
-        this._hinweisListe(p).map(([, , t]) => String(t).replace(/<[^>]+>/g, "")))) +
-      `<details><summary>So funktioniert's</summary><p>Unter den Hinweisen stehen ${DA_WG_ERKL}</p><p><b>Ansicht bleibt stehen (neu in 1.4):</b> Was du antippst, bleibt an seiner Stelle auf dem Bildschirm – auch wenn die Karte neu zeichnet oder kurz lädt. Verschwindet es (etwa weil es erledigt ist), rückt das Nächste an seinen Platz. Aufgeklapptes rollt nur so weit ins Bild, dass sein Anfang zu sehen ist – nie mehr von selbst ganz nach oben. Sobald du selbst rollst, hält die Karte nichts mehr fest.</p></details>`;
+        this._hinweisListe(p).map(([, , t]) => String(t).replace(/<[^>]+>/g, ""))));
   }
 
   _agp(p, W) {

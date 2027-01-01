@@ -229,8 +229,8 @@ async function main() {
   echt._daten = { heute: tage.length ? new Date().toISOString().slice(0, 10) : "", tz: "Europe/Berlin", tage };
   echt._zeichnen();
   html = echt.shadowRoot.innerHTML;
-  assert.ok(html.includes("<summary>So gibt es die Abzeichen</summary>"));
-  assert.ok(html.includes("<summary>Kompakte Leiste (z. B. auf dem Haupt-Tab)</summary>"));
+  assert.ok(html.includes(`data-hk="abzeichen"`) && html.includes(`<div class="hk-text" data-hk-text="abzeichen" hidden>`) && !html.includes("<details")); // ab 1.7.0: kleines Fragezeichen am Kopf
+  assert.ok(html.includes("<b>Kompakte Leiste (z. B. auf dem Haupt-Tab):</b>"));
   assert.ok(html.includes("darf in jedem Dashboard liegen"));
   ok("volle Ansicht: neue zugeklappte Erklärung");
   schreiben("voll.html", html);
